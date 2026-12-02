@@ -78,6 +78,8 @@ module mod_variables
       real, dimension(:,:),     allocatable :: one_plus_eta_edge_2_ave_df                   ! (ngl,nface)
       real, dimension(:,:,:,:), allocatable :: uvb_face_ave_df                              ! (nvar_btp-2,2,ngl,nface)
       real, dimension(:),       allocatable :: etacor_src_df       ! (npoin) eta_cor BTP mass source, before M^-1
+      real, dimension(:,:),     allocatable :: flux_match_df       ! (3,npoin) sphere flux match: scaled J grad(xi,eta,zeta).F
+      real, dimension(:,:),     allocatable :: flux_match_face_df  ! (ngl,nface) sphere flux match: scaled J_f n.F*
       ! Split-form (well-balanced) pressure: interface pressures A_2..A_{L+1} and beta_m/2
       real, dimension(:,:),     allocatable :: bcl_pprime_df        ! (nlayers,npoin) A_2..A_{L+1}
       real, dimension(:),       allocatable :: bcl_dalpha           ! (nlayers) beta_m/2 = (alpha_k - alpha_{k+1})/2
@@ -218,6 +220,7 @@ contains
             btp%Qv_face_ave_df, btp%Qw_face_ave_df, btp%ope_face_ave_df,                    &
             btp%ope2_face_ave_df, btp%one_plus_eta_edge_2_ave_df, btp%uvb_face_ave_df,      &
             btp%etacor_src_df, btp%bcl_pprime_df, btp%bcl_dalpha, btp%bcl_pprime_face_df,    &
+            btp%flux_match_df, btp%flux_match_face_df,                                      &
             btp%colloc_flux_df, btp%ope_pp_df, btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n)
       end if
 
@@ -316,10 +319,13 @@ contains
             btp%one_plus_eta_edge_2_ave_df(b%ngl,G%nface),                             &
             btp%uvb_face_ave_df(inp%nvar_btp-2,2,b%ngl,G%nface),                       &
             btp%etacor_src_df(G%npoin),                                                &
+            btp%flux_match_df(3,G%npoin), btp%flux_match_face_df(b%ngl,G%nface),       &
             btp%bcl_pprime_df(inp%nlayers,G%npoin), btp%bcl_dalpha(inp%nlayers),       &
             btp%bcl_pprime_face_df(inp%nlayers,2,b%ngl,G%nface),                       &
             stat=stat)
          btp%etacor_src_df = 0.0
+         btp%flux_match_df = 0.0
+         btp%flux_match_face_df = 0.0
          btp%bcl_pprime_face_df = 0.0
          if (stat /= 0) stop "** Not Enough Memory – mod_allocate_mlswe (btp collocation)"
 

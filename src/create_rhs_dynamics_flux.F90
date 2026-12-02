@@ -44,13 +44,11 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
    nboun_valid = ref%nboun_valid
    nvarb_f      = inp%nvar_btp
    bcl_stride_f = inp%nvar_bcl
-   dry_cutoff_f = inp%dry_cutoff   ! scalar copy: inp itself is not on the device
-   pb_idx_f     = inp%nvar_btp + 1  ! pbprime is packed right after the momentum block
-   has_w        = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+   dry_cutoff_f = inp%dry_cutoff
+   pb_idx_f     = inp%nvar_btp + 1    ! pbprime after the momentum block
+   has_w        = (inp%nvar_btp == 5) ! sphere: w carried
 
-   ! One gang per valid MPI face; iquad is vectorised within each face.
-   ! rhs scatter uses atomic: different iquad lanes and different faces can
-   ! write to the same volume node through imapl.
+   ! One gang per MPI face, vector over iquad
    !$acc parallel loop async(1) gang private(iface, el, flux) &
    !$acc    present(G%face, G%intma, mf%normal_vector_q, mf%jac_faceq, mf%imapl, &
    !$acc            b%psiq, init%alpha_mlswe, ref%q_send, ref%q_recv, rhs, &
@@ -136,16 +134,7 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
                end if
             end do
 
-            ! Dry-cell protection, matching the volume/face BCL flux
-            ! routines. Thickness is CLAMPED (not zeroed) to a floor so
-            ! H_bcl_ql/qr's cumulative pprime bookkeeping stays continuous
-            ! across dry_cutoff; velocity is zeroed, which alone fully
-            ! suppresses this layer's Qu/Qv/Qw flux terms (each is a product
-            ! of two velocity components) regardless of the floored
-            ! thickness. Without this, a phantom contribution would leak
-            ! into btp%H_face_ave/Qu_face_ave/Qv_face_ave/Qw_face_ave --
-            ! exactly the consistency targets the volume/face routines'
-            ! deficit-redistribution logic spreads onto the wet layers.
+            ! Dry layer: floor thickness, zero velocity
             if (ppl < (gravity/init%alpha_mlswe(k)) * dry_cutoff_f) then
                ppl = (gravity/init%alpha_mlswe(k)) * dry_cutoff_f
                upl = 0.0;  vpl = 0.0;  wpl = 0.0
@@ -240,8 +229,7 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
 
       end do ! iquad pass 1
 
-      ! Scatter flux into rhs
-      ! Implicit barrier after pass 1 ensures flux is fully written before read.
+      ! Store RHS
       !$acc loop vector
       do iquad = 1, nq_f
          wq      = mf%jac_faceq(iquad,1,iface)
@@ -285,10 +273,6 @@ end subroutine create_nbhs_face_df
 !>@date January 2016 by M.A. Kopera - accounts for non-conforming faces
 !>@date April 2024 modified by Yao Gahounzo
 !>@date May 2026 GPU port by Yao Gahounzo
-!>  One gang per MPI boundary face.  q_send/q_recv must be present on device
-!>  before calling (upload via !$acc update device after mpi_waitall + unpack).
-!>  rhs and btp%*_face_ave are already on device.  rhs is scattered with
-!>  atomics; face_ave entries are (iquad,iface)-unique per gang — no atomics.
 !----------------------------------------------------------------------!
 
 subroutine create_nbhs_face_df_v0(G, inp, b, mf, par, btp, init, rhs, q_send, q_recv, nvarb)
@@ -334,8 +318,7 @@ subroutine create_nbhs_face_df_v0(G, inp, b, mf, par, btp, init, rhs, q_send, q_
    real,    dimension(b%ngl) :: hi_c
    integer, dimension(b%ngl) :: I_l
 
-   ! Capture derived-type scalars for GPU firstprivate.
-   integer :: ngl_f, nq_f, nlayers_f, nboun_f
+   integer :: ngl_f, nq_f, nlayers_f, nboun_f   ! scalar copies
    ngl_f     = b%ngl
    nq_f      = b%nq
    nlayers_f = inp%nlayers
@@ -372,7 +355,7 @@ subroutine create_nbhs_face_df_v0(G, inp, b, mf, par, btp, init, rhs, q_send, q_
       iface = par%nbh_send_recv(jj)
       el    = G%face(7, iface)
 
-      ! Precompute left element node indices once per face.
+      ! Left node indices of the face
       !$acc loop seq
       do n = 1, ngl_f
          il     = mf%imapl(1, n, 1, iface)
@@ -392,7 +375,7 @@ subroutine create_nbhs_face_df_v0(G, inp, b, mf, par, btp, init, rhs, q_send, q_
             hi_c(n) = b%psiq(n, iquad)
          end do
 
-         ! Project LEFT state from packed send buffer (this processor's boundary data).
+         ! Left state (send buffer)
          qbl(1) = 0.0;  qbl(2) = 0.0;  qbl(3) = 0.0;  qbl(4) = 0.0
          pbl = 0.0
          !$acc loop seq
@@ -405,7 +388,7 @@ subroutine create_nbhs_face_df_v0(G, inp, b, mf, par, btp, init, rhs, q_send, q_
             pbl    = pbl    + hi * q_send(5, n, jj)
          end do
 
-         ! Project RIGHT state from receive buffer (neighbour's boundary data).
+         ! Right state (receive buffer)
          qbr(1) = 0.0;  qbr(2) = 0.0;  qbr(3) = 0.0;  qbr(4) = 0.0
          pbr = 0.0
          !$acc loop seq
@@ -443,7 +426,7 @@ subroutine create_nbhs_face_df_v0(G, inp, b, mf, par, btp, init, rhs, q_send, q_
          H_bcl_ql  = 0.0;  H_bcl_qr  = 0.0
          pprime_lk = 0.0;  pprime_rk = 0.0
 
-         ! Layer projection + flux accumulation.
+         ! Layer contributions
          !$acc loop seq
          do k = 1, nlayers_f
             pkl = 0.0;  pkr = 0.0
@@ -492,7 +475,7 @@ subroutine create_nbhs_face_df_v0(G, inp, b, mf, par, btp, init, rhs, q_send, q_
 
          H_bcl_q = one_eta2 * H_bcl_q
 
-         ! Time-average accumulators — (iquad,iface) unique per gang, no atomics.
+         ! Time-average accumulators
          btp%btp_mass_flux_face_ave(1,iquad,iface) = btp%btp_mass_flux_face_ave(1,iquad,iface) + flux_edge_x
          btp%btp_mass_flux_face_ave(2,iquad,iface) = btp%btp_mass_flux_face_ave(2,iquad,iface) + flux_edge_y
          btp%H_face_ave(iquad,iface)    = btp%H_face_ave(iquad,iface)    + H_bcl_q
@@ -531,8 +514,7 @@ subroutine create_nbhs_face_df_v0(G, inp, b, mf, par, btp, init, rhs, q_send, q_
          wq_flux_u  = wq * flux_u
          wq_flux_v  = wq * flux_v
 
-         ! RHS scatter — left element only (right element is on the MPI neighbour).
-         ! Atomics: different MPI boundary faces of the same element share nodes.
+         ! Store RHS: left side only
          !$acc loop seq
          do n = 1, ngl_f
             hi = hi_c(n)
@@ -574,11 +556,9 @@ subroutine create_nbhs_face_df_lap(G, inp, b, mf, par, btp, rhs, ref, tsp, nvarb
    type(mref),        intent(in)    :: ref
    type(tensor_CS),   intent(in)    :: tsp
 
-   !global arrays
    integer, intent(in) :: nvarb
    real, intent(inout) :: rhs(nvarb, G%npoin)
 
-   !local variables
 
    integer :: kk, ivar, iquad, i, ip, iface, el, il, jl, kl
    integer :: ngl_f, nboun_f, nw
@@ -952,10 +932,7 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
 
 end subroutine create_nbhs_face_bcl
 
-! sphere_hex counterpart of create_nbhs_face_bcl: adds the w-momentum row
-! (mass,u,v,w -> 4-wide ql/qr, 3-component flux tensors, nzl normal, rhs(4,...)).
-! Forked rather than has_w-gated per the reference (hnumo-sphere) design, since
-! the baroclinic RHS pipeline there is itself split cartesian/sphere.
+! Sphere version of create_nbhs_face_bcl (mass, u, v, w)
 subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, q_send_bcl, q_recv_bcl)
 
    use mod_grid,      only: grid
@@ -1063,17 +1040,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
                end do
             end do
 
-            ! Dry-cell protection. Thickness is CLAMPED, not zeroed, to a
-            ! floor so the H_face pressure bookkeeping stays continuous
-            ! across dry_cutoff. Velocity perturbation is zeroed to keep a
-            ! dry layer's noisy velocity estimate out of the uu/vv/ww
-            ! averages; actual flux suppression comes from is_dry_l/is_dry_r
-            ! below.
-            !
-            ! is_dry_l/is_dry_r are decided ONCE here and reused below
-            ! instead of re-deriving from dpl/dpr after clamping, to avoid
-            ! dividing by btp%ope_face_ave (which can be arbitrarily small)
-            ! to land dpl/dpr exactly on the threshold.
+            ! Dry layer: floor thickness, zero velocity; is_dry_l/r decided once here
             is_dry_l = (ql(1,k) * btp%ope_face_ave(1,iquad,iface) < g_over_alpha(k) * inp%dry_cutoff)
             if (is_dry_l) then
                ql(1,k) = g_over_alpha(k) * inp%dry_cutoff
@@ -1232,9 +1199,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
             H_face_q(k+1) = H_face_q(k+1) + H_corr1
          end do
 
-         ! Rescale so the layer sum matches the BTP-averaged H, skipping
-         ! layers whose H_face_q is already zero (dry) so a poorly
-         ! conditioned weight can't corrupt an already-correct zero.
+         ! Scale to the barotropic H (not for dry layers)
          acceleration = sum(H_face_q(:))
          if (acceleration > 0.0) then
             weight = btp%H_face_ave(iquad,iface) / acceleration
@@ -1301,12 +1266,10 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
    type(initial),     intent(in)    :: init
    integer,           intent(in)    :: multirate
 
-   !global arrays
    real, intent(inout) :: rhs(G%npoin, inp%nlayers)
    real, intent(in)    :: q_send(inp%nvar_bcl*inp%nlayers, b%ngl, par%num_send_recv_total)
    real, intent(in)    :: q_recv(inp%nvar_bcl*inp%nlayers, b%ngl, par%num_send_recv_total)
 
-   !local variables
 
    integer :: kk, ivar
    integer :: k, iface, iquad, el, il, jl, I, kl, n, index
@@ -1325,10 +1288,7 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
    nvarb_f       = inp%nvar_bcl
    nboun_valid_f = ref%nboun_valid
 
-   ! kk runs over the packed/filtered MPI-boundary face list (ref%face_pack_list,
-   ! nboun_valid), matching how q_send/q_recv were actually packed in
-   ! unpack_data_dg_general_bcl -- NOT the raw par%num_nbh/nbh_send_recv walk,
-   ! which is only correct if every entry happens to satisfy the packing filter.
+   ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
    !$acc               mf%imapl, mf%normal_vector_q, mf%jac_faceq, b%psiq,     &
    !$acc               init%alpha_mlswe, btp%ope_face_ave, btp%uvb_face_ave,                     &
@@ -1456,14 +1416,7 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
 
 end subroutine create_nbhs_face_bcl_continuity
 
-! Sphere counterpart of create_nbhs_face_bcl_continuity: 4-wide (mass,u,v,w)
-! interpolation, 3-component face normal, mirroring the mass-specific subset
-! of create_nbhs_face_bcl_sphere (:979-1298) -- ql/qr interpolation, dry-cell
-! clamping, upwind dp_flux selection, dp_deficit consistency correction, final
-! one-sided scatter. No pressure/geopotential bookkeeping (H_face_q/z_face/
-! p_face) or momentum flux tensor (udp_flux/vdp_flux/wdp_flux) -- confirmed by
-! direct reading that mass flux (dp_flux, built purely from ql/qr/dry-clamping/
-! upwind selection) has no dependency on either, those are momentum-only.
+! Sphere version of create_nbhs_face_bcl_continuity (mass only)
 subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, init, rhs, q_send, q_recv, multirate)
 
    use mod_grid,      only: grid
@@ -1488,12 +1441,10 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    type(initial),     intent(in)    :: init
    integer,           intent(in)    :: multirate
 
-   !global arrays
    real, intent(inout) :: rhs(G%npoin, inp%nlayers)
    real, intent(in)    :: q_send(inp%nvar_bcl*inp%nlayers, b%ngl, par%num_send_recv_total)
    real, intent(in)    :: q_recv(inp%nvar_bcl*inp%nlayers, b%ngl, par%num_send_recv_total)
 
-   !local variables
    integer :: kk, ivar
    integer :: k, iface, iquad, el, il, jl, kl, I, n, index
 
@@ -1516,10 +1467,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    nboun_valid_f = ref%nboun_valid
    dry_cutoff_l  = inp%dry_cutoff
 
-   ! kk runs over the packed/filtered MPI-boundary face list (ref%face_pack_list,
-   ! nboun_valid), matching how q_send/q_recv were actually packed in
-   ! unpack_data_dg_general_bcl -- NOT the raw par%num_nbh/nbh_send_recv walk,
-   ! which is only correct if every entry happens to satisfy the packing filter.
+   ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
    !$acc               mf%imapl, mf%normal_vector_q, mf%jac_faceq, b%psiq,     &
    !$acc               init%alpha_mlswe, btp%ope_face_ave, btp%uvb_face_ave,   &
@@ -1573,7 +1521,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
                end do
             end do
 
-            ! Dry-cell protection, same convention as create_nbhs_face_bcl_sphere.
+            ! Dry layer: floor thickness, zero velocity
             is_dry_l = (ql(1) * qbl(1,iquad) < g_over_alpha(k) * dry_cutoff_l)
             if (is_dry_l) then
                ql(1) = g_over_alpha(k) * dry_cutoff_l
@@ -1686,12 +1634,10 @@ subroutine create_nbhs_face_bcl_momentum(G, inp, b, mf, par, ref, btp, init, rhs
    type(initial),     intent(in)    :: init
    integer,           intent(in)    :: multirate
 
-   !global arrays
    real, intent(inout) :: rhs(2, G%npoin, inp%nlayers)
    real, intent(in)    :: q_send(inp%nvar_bcl*inp%nlayers, b%ngl, par%num_send_recv_total)
    real, intent(in)    :: q_recv(inp%nvar_bcl*inp%nlayers, b%ngl, par%num_send_recv_total)
 
-   !local variables
 
    integer :: kk, ivar
 
@@ -1721,10 +1667,7 @@ subroutine create_nbhs_face_bcl_momentum(G, inp, b, mf, par, ref, btp, init, rhs
    nvarb_f       = inp%nvar_bcl
    nboun_valid_f = ref%nboun_valid
 
-   ! kk runs over the packed/filtered MPI-boundary face list (ref%face_pack_list,
-   ! nboun_valid), matching how q_send/q_recv were actually packed in
-   ! unpack_data_dg_general_bcl -- NOT the raw par%num_nbh/nbh_send_recv walk,
-   ! which is only correct if every entry happens to satisfy the packing filter.
+   ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                      &
    !$acc               mf%imapl, mf%normal_vector_q, mf%jac_faceq, b%psiq,      &
    !$acc               init%alpha_mlswe, init%zbot_face,                         &
@@ -2012,7 +1955,6 @@ subroutine create_nbhs_face_df_lap_bcl(G, inp, b, mf, par, btp, ref, tsp, rhs, q
    integer,           intent(in)    :: multirate
    integer,           intent(in)    :: nvel
 
-   !global arrays
    real, intent(inout) :: rhs(nvel, G%npoin, nlayers)
    real, intent(in)    :: q_send(ref%nbcl_var_lap, b%ngl, par%num_send_recv_total)
    real, intent(in)    :: q_recv(ref%nbcl_var_lap, b%ngl, par%num_send_recv_total)
@@ -2128,13 +2070,11 @@ subroutine create_nbhs_face_quad_layer(G, b, par, q_face, q_send, q_recv, nvarb,
    type(basis),       intent(in)    :: b
    type(parallel_CS), intent(in)    :: par
 
-   !global arrays
    integer, intent(in) :: nvarb, nlayers, nq
    real, intent(inout) :: q_face(nvarb, 2, nq, G%nface, nlayers)
    real, intent(in)    :: q_send(nvarb, nq, par%num_send_recv_total, nlayers)
    real, intent(in)    :: q_recv(nvarb, nq, par%num_send_recv_total, nlayers)
 
-   !local variables
 
    integer ::iface,k
    integer :: ilocl, nq_i, nq_j, plane_ij

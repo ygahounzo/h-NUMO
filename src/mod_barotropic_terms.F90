@@ -38,10 +38,9 @@ module mod_barotropic_terms
         real :: nx, ny, nz, unl
         logical :: has_w
 
-        has_w = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+        has_w = (inp%nvar_btp == 5) ! sphere: w carried
 
-        ! Sphere tangency constraint: remove radial momentum component at all nodes
-        ! so momentum stays tangent to the sphere surface (kvector = r_hat).
+        ! Sphere: remove the radial momentum
         if (has_w) then
             !$acc parallel loop async(1) present(init%kvector, qb) private(nx, ny, nz, unl)
             do I = 1, G%npoin
@@ -106,8 +105,7 @@ module mod_barotropic_terms
         end do
         !$acc end parallel loop
 
-        ! Solid body rotation: restore momentum direction from the fixed initial
-        ! (t=0) analytic wind field, held constant for the whole run.
+        ! Solid body rotation: momentum direction from the initial wind field
         if (has_w .and. trim(inp%test_case) == 'solid_body') then
             !$acc parallel loop async(1) present(qb, init%qb_df)
             do I = 1, G%npoin
@@ -122,10 +120,8 @@ module mod_barotropic_terms
 
     subroutine btp_bcl_coeffs_qdf(G, inp, b, tsp, bcl, btp, qprime_df, alpha_mlswe, pbprime_df)
 
-        ! Compute baroclinic coefficients in the advective barotropic momentum fluxes
-        ! and in the barotropic pressure forcing.  Also precomputes the BCL layer
-        ! integrals at quad points (btp%bcl_*) so they need not be recomputed each
-        ! BTP substep — qprime_df is fixed during BTP subcycling.
+        ! Layer coefficients of the barotropic fluxes and pressure (btp%bcl_*),
+        ! once per stage (qprime_df is fixed in the sub-cycle)
 
         use mod_grid,      only: grid
         use mod_input,     only: input
@@ -160,11 +156,9 @@ module mod_barotropic_terms
         npoin_q_l = G%npoin_q
         nlayers_l = inp%nlayers
         npts_l    = b%npts
-        has_w     = (inp%nvar_bcl == 4) ! w (vertical velocity) is only carried on sphere_hex
+        has_w     = (inp%nvar_bcl == 4) ! sphere: w carried
 
-        ! Fused single kernel: one thread per node, seq over layers and neighbours.
-        ! Eliminates the graduv temporary and the sequential k-loop with its
-        ! 3*nlayers kernel launches.  btp sums accumulated privately per node.
+        ! One thread per node
         !$acc parallel loop gang vector &
         !$acc    present(bcl%dpprime_visc, bcl%dpp_graduvw, bcl%dpp_uvp, &
         !$acc            btp%btp_dpp_graduvw, &
@@ -211,7 +205,7 @@ module mod_barotropic_terms
                     end if
                 end do
 
-                ! x/y gradient components — sphere-corrected metric (no size change)
+                ! x and y gradients
                 bcl%dpp_graduvw(1,Iq,k) = dpp*du_dx
                 bcl%dpp_graduvw(2,Iq,k) = dpp*du_dy
                 bcl%dpp_graduvw(3,Iq,k) = dpp*dv_dx
@@ -223,7 +217,7 @@ module mod_barotropic_terms
                 btg(1:4) = btg(1:4) + bcl%dpp_graduvw(1:4,Iq,k)
                 pbps = pbps + dpp
 
-                ! Sphere-only: z-gradient of u/v (for future 3D laplacian) then full 3D grad(w).
+                ! Sphere: z gradients
                 if (has_w) then
                     bcl%dpp_graduvw(5,Iq,k) = dpp*du_dz
                     bcl%dpp_graduvw(6,Iq,k) = dpp*dv_dz
@@ -245,9 +239,7 @@ module mod_barotropic_terms
         end do
         !$acc end parallel loop
 
-        ! Precompute BCL layer integrals at quad points.
-        ! qprime_df is fixed during BTP subcycling, so this runs once per RK stage.
-        ! One thread per quadrature point.
+        ! Layer coefficients at the quad points
         !$acc parallel loop gang vector                                            &
         !$acc    private(pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1,            &
         !$acc            H_b, H_bclq, flux, pbq, hi, I)                          &
@@ -260,14 +252,14 @@ module mod_barotropic_terms
 
            flux = 0.0
 
-           ! Interpolate pbprime_df to quad point (static — same for all stages).
+           ! pbprime at the quad point
            !$acc loop seq
            do ip = 1, npts_l
               I   = tsp%indexq(ip, Iq)
               pbq = pbq + tsp%psih(ip, Iq) * pbprime_df(I)
            end do
 
-           ! Layer loop: accumulate H_b and the velocity-product flux tensor.
+           ! Layer loop: H_b and the momentum flux
            !$acc loop seq
            do k = 1, nlayers_l
               pp_k = 0.0;  up_k = 0.0;  vp_k = 0.0;  wp_k = 0.0
@@ -282,18 +274,7 @@ module mod_barotropic_terms
                  if (has_w) wp_k = wp_k + hi * qprime_df(4, I, k)
               end do
 
-              ! Dry-cell protection, matching the volume/face BCL flux
-              ! routines. Thickness is CLAMPED (not zeroed) to a floor so
-              ! H_bclq's cumulative pprime_k bookkeeping stays continuous
-              ! across dry_cutoff; velocity is zeroed, which alone fully
-              ! suppresses this layer's flux terms (every flux(i,j) entry
-              ! below is a product of two velocity components) regardless of
-              ! the floored thickness. Without this, a phantom contribution
-              ! would leak into bcl_H/bcl_flux, then into
-              ! btp%H_ave/Qu_ave/Qv_ave (accumulated every BTP substep in
-              ! mod_rhs_btp.F90) -- exactly the consistency targets the
-              ! volume/face routines' deficit-redistribution logic spreads
-              ! onto the wet layers.
+              ! Dry layer: floor thickness, zero velocity
               if (pp_k < (gravity/alpha_mlswe(k)) * inp%dry_cutoff) then
                  pp_k = (gravity/alpha_mlswe(k)) * inp%dry_cutoff
                  up_k = 0.0;  vp_k = 0.0;  wp_k = 0.0
@@ -303,8 +284,7 @@ module mod_barotropic_terms
               H_bclq = 0.5 * alpha_mlswe(k) * (pprime_k1**2 - pprime_k**2)
               H_b = H_b + H_bclq
 
-              ! flux(i,j) = sum_k vel_i,k * (pp_k * vel_j,k), for velocity components
-              ! (1=u,2=v,3=w). The 3rd row/col only exists (and is only computed) on sphere.
+              ! flux(i,j) = sum_k u_i,k (pp_k u_j,k); w row and column on the sphere only
               flux(1,1) = flux(1,1) + up_k*(pp_k*up_k)
               flux(2,1) = flux(2,1) + vp_k*(pp_k*up_k)
               flux(1,2) = flux(1,2) + up_k*(pp_k*vp_k)
@@ -319,7 +299,7 @@ module mod_barotropic_terms
 
               pprime_k = pprime_k1
            end do
-           ! After the k loop, pp_k/up_k/vp_k/wp_k hold the bottom-layer values.
+           ! pp_k, up_k, vp_k, wp_k: bottom layer
 
            btp%bcl_H(Iq) = H_b
            btp%pbq(Iq)   = pbq

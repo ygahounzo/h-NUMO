@@ -32,7 +32,8 @@ contains
       use mod_tensor,            only: tensor_CS
       use mod_rhs_btp,           only: create_rhs_btp
       use mod_barotropic_terms,  only: btp_mom_boundary_df
-      use mod_btp_colloc,        only: btp_colloc_begin, create_rhs_btp_colloc, btp_colloc_to_quad
+      use mod_btp_colloc,        only: btp_colloc_begin, create_rhs_btp_colloc, btp_colloc_to_quad, &
+                                       btp_colloc_flux_match, btp_colloc_flux_match_quad
       use mod_laplacian_quad,    only: btp_create_laplacian
 
       implicit none
@@ -58,15 +59,10 @@ contains
 
       nvarb_f = inp%nvar_btp
 
-      ! All device work of the barotropic sub-steps is queued on async queue 1
-      ! (here and in create_rhs_btp / btp_mom_boundary_df and the routines
-      ! they call), so the host does not wait after every kernel. Host-side
-      ! synchronisation happens only where the host needs device results:
-      ! before the MPI sends (pack_and_send_df_btp), before the (synchronous)
-      ! viscosity path, and at the end of this routine. (check_btp_thickness,
-      ! which also waited, is commented out for now.)
+      ! Device work runs on async queue 1; the host waits only before MPI sends,
+      ! the viscosity and at the end
 
-      ! Zero-initialise all accumulation buffers on device.
+      ! Zero the accumulators
       !$acc kernels async(1) present(btp%one_plus_eta_edge_2_ave, btp%uvb_ave, btp%uvb_ave_df,      &
       !$acc                  btp%ope_ave, btp%btp_mass_flux_ave, btp%H_ave,                &
       !$acc                  btp%Qu_ave, btp%Qv_ave, btp%Qw_ave, btp%ope2_ave_df,          &
@@ -90,10 +86,10 @@ contains
       btp%rhs_btp_visc            = 0.0;  btp%nu_smag             = 0.0
       !$acc end kernels
 
-      ! Collocated BTP (CPU): reset the nodal accumulators, build the layer coefficients
+      ! Collocated BTP: zero the nodal accumulators, build the layer coefficients
       if (inp%btp_collocation) call btp_colloc_begin(G, inp, b, init, btp, qprime_df)
 
-      ! Time loop for the barotropic solver, with SSPRK time integration.
+      ! Barotropic sub-steps (SSPRK)
       do mstep = 1, init%N_btp
 
          !$acc kernels async(1) present(btp%qb0_df, qb_df)
@@ -106,7 +102,7 @@ contains
             a1  = init%ssprk_a(ik,2)
             a2  = init%ssprk_a(ik,3)
             dtt = dt_btp_in * init%ssprk_beta(ik)
-            ! Stage weight of the averages: 1 (equal weights) unless collocated BTP.
+            ! Stage weight of the averages (1 unless collocated)
             wst_l = 1.0
             if (inp%btp_collocation) wst_l = real(inp%kstages) * init%ssprk_w(ik)
 
@@ -131,10 +127,7 @@ contains
             do I = 1, G%npoin
                btp%ope2_ave_df(I) = btp%ope2_ave_df(I) + wst_l*(1.0 + qb_df(2,I)/init%pbprime_df(I))**2
 
-               ! Momentum components: u,v[,w] -> uvb_ave_df(1..nvarb_f-2), rhs_btp(2..nvarb_f-1),
-               ! rhs_btp_visc(1..nvarb_f-2) (one viscosity row per momentum component).
-               ! qb_df(1,I) is unchanged until after this loop, so its reciprocal is
-               ! computed once and reused rather than dividing on every iv.
+               ! Momentum components u, v (, w)
                inv_qb1 = 1.0 / qb_df(1,I)
                !$acc loop seq
                do iv = 3, nvarb_f
@@ -162,15 +155,19 @@ contains
 
       end do
 
-      ! tau_wind is constant over sub-steps; skip the accumulation loop.
+      ! tau_wind is constant over the sub-steps
       !$acc kernels async(1) present(btp%tau_wind_ave, init%tau_wind)
       btp%tau_wind_ave = init%tau_wind
       !$acc end kernels
 
-      ! Collocated barotropic RHS: map the nodal accumulators to the quad arrays.
-      if (inp%btp_collocation) call btp_colloc_to_quad(G, inp, b, tsp, btp)
+      ! Collocated BTP: flux match and interpolation of the averages to the quad points
+      if (inp%btp_collocation) then
+         call btp_colloc_flux_match(G, inp, b, mf, mt, tsp, btp)
+         call btp_colloc_to_quad(G, inp, b, tsp, btp)
+         call btp_colloc_flux_match_quad(G, inp, b, mf, mt, tsp, btp)
+      end if
 
-      ! Normalise accumulators on GPU — no host round-trip needed.
+      ! Sums -> averages
       N_inv = 1.0 / real(inp%kstages * init%N_btp)
 
       !$acc kernels async(1) present(btp%uvb_ave_df, btp%ope2_ave_df, btp%ope2_ave, btp%ope_ave,    &
@@ -205,7 +202,7 @@ contains
       btp%graduvb_face_ave         = N_inv * btp%graduvb_face_ave
       !$acc end kernels
 
-      ! The baroclinic code reads the averages next (synchronously).
+      ! Wait before the baroclinic step reads the averages
       !$acc wait(1)
 
    end subroutine ti_barotropic_ssprk_mlswe

@@ -41,10 +41,10 @@ contains
       real, dimension(inp%nvar_btp,G%npoin),               intent(in)  :: qb_df
       real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers),   intent(in)  :: qprime_df
 
-      ! 1. MPI halo exchange (host).
+      ! 1. MPI halo exchange
       call btp_create_precommunicator(G, inp, b, mf, init, par, ref, mpic, qb_df, qprime_df, inp%nvar_btp)
 
-      ! 2. Volume terms (zeros rhs_btp), then 3. local face fluxes.
+      ! 2. Volume terms, 3. local face fluxes
       if (inp%lgpu_kernels) then
          call create_rhs_btp_volume_qdf_qp_gpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
          call create_btp_fluxes_qdf_gpu(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
@@ -53,24 +53,16 @@ contains
          call create_btp_fluxes_qdf(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
       end if
 
-      ! 4. Post-communicator: mpi_waitall → unpack → upload q_recv to GPU →
-      !    GPU create_nbhs_face_df adds MPI boundary fluxes into device rhs_btp
-      !    and device btp%*_face_ave.  rhs_btp stays on device until step 5.
+      ! 4. MPI face fluxes
       call btp_create_postcommunicator(G, inp, b, mf, par, btp, init, ref, mpic, rhs_btp, inp%nvar_btp-1)
-      ! rhs_btp stays on device; mass-matrix scaling is fused into the SSPRK update in the caller.
+      ! M^-1 is applied in the SSPRK update
 
    end subroutine create_rhs_btp
 
 
    subroutine create_rhs_btp_volume_qdf(G, b, inp, init, btp, tsp, rhs_btp, qb_df)
       !===========================================================================
-      !  Volume contribution to the barotropic RHS (DG weak form, interior).
-      !
-      !  One gang per element processes all its nqx*nqy quad points sequentially,
-      !  accumulates into a gang-private rhs_loc(3,npts), then scatters to global
-      !  rhs_btp once with no atomics.
-      !  DG nodes are element-local so the final scatter has no race conditions.
-      !  Time-average arrays (btp%*_ave) are indexed by Iq which is unique per gang.
+      !  Barotropic volume term (GPU, one gang per element)
       !===========================================================================
       use mod_grid,      only: grid
       use mod_basis,     only: basis
@@ -123,7 +115,7 @@ contains
       !$acc               btp%uvb_ave, btp%btp_mass_flux_ave, btp%ope2_ave,        &
       !$acc               btp%bcl_H, btp%bcl_flux, btp%bcl_btp_flux, btp%pbq)
 
-      ! Zero rhs_btp on device.
+      ! Zero rhs_btp
       !$acc kernels
       rhs_btp = 0.0
       !$acc end kernels
@@ -142,7 +134,7 @@ contains
       !$acc   firstprivate(npts_l, botfr_l, cd_mlswe_l, alpha_bot_l, npts_q)
       do ie = 1, nelem_l
 
-         ! Zero gang-private accumulator for this element's nodes.
+         ! Zero the element accumulator
          !$acc loop seq
          do ip = 1, npts_l
             rhs_loc(1, ip) = 0.0
@@ -150,14 +142,14 @@ contains
             rhs_loc(3, ip) = 0.0
          end do
 
-         ! Loop over all nqx*nqy quadrature points of element ie sequentially.
+         ! Quadrature points of the element
          !$acc loop seq
          do ijq = 1, npts_q
 
             Iq = tsp%indexq_e(ijq, ie)
             wq = tsp%wjac(Iq)
 
-            ! Barotropic projection (qb_df changes each substep).
+            ! Barotropic state at the point
             dp = 0.0;  dpp = 0.0;  udp = 0.0;  vdp = 0.0
             !$acc loop seq
             do ip = 1, npts_l
@@ -172,7 +164,7 @@ contains
             ub = udp / dp
             vb = vdp / dp
 
-            ! Load BCL layer integrals precomputed once per RK stage.
+            ! Layer coefficients of this sub-cycle
             Hq      = btp%bcl_H(Iq)
             sum_up2 = btp%bcl_flux(1,1,Iq)
             sum_uv  = btp%bcl_flux(1,2,Iq)
@@ -216,7 +208,7 @@ contains
             Qv1 = ub * vdp + ope * sum_uv
             Qv2 = vb * vdp + ope * sum_vp2
 
-            ! Time-average accumulators (Iq unique per gang — no race)
+            ! Time-average accumulators
             btp%H_ave(Iq)  = btp%H_ave(Iq)  + Hq
             btp%Qu_ave(1,Iq) = btp%Qu_ave(1,Iq) + Qu1
             btp%Qu_ave(2,Iq) = btp%Qu_ave(2,Iq) + Qu2
@@ -232,7 +224,7 @@ contains
             btp%uvb_ave(1,Iq)           = btp%uvb_ave(1,Iq)           + ub
             btp%uvb_ave(2,Iq)           = btp%uvb_ave(2,Iq)           + vb
 
-            ! Add hydrostatic pressure to the diagonal flux components.
+            ! Pressure on the diagonal
             Qu1 = Qu1 + Hq
             Qv2 = Qv2 + Hq
 
@@ -241,7 +233,7 @@ contains
             wq_Qu1 = wq * Qu1;   wq_Qu2 = wq * Qu2
             wq_Qv1 = wq * Qv1;   wq_Qv2 = wq * Qv2
 
-            ! Accumulate into gang-private array (no race: one gang per element).
+            ! Accumulate for the element
             !$acc loop seq
             do ip = 1, npts_l
                hi   = tsp%psih(ip, Iq)
@@ -254,8 +246,7 @@ contains
 
          end do
 
-         ! Scatter local accumulator to global rhs_btp.
-         ! No atomics: DG nodes belong to exactly one element.
+         ! Store RHS
          Iq = tsp%indexq_e(1, ie)
          !$acc loop seq
          do ip = 1, npts_l
@@ -272,37 +263,10 @@ contains
 
    subroutine create_rhs_btp_volume_qdf_qp_gpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
       !===========================================================================
-      !  Volume contribution — v1 physics.
-      !  BCL layer integrals (H_b, sum_up2, etc.) are precomputed once per RK
-      !  stage by btp_bcl_coeffs_qdf into btp%bcl_* arrays; only qb_df
-      !  interpolation is done per substep.
-      !
-      !  Four kernels, no atomics:
-      !    A0) one thread per (element, node row m, quad column iqx): qb_df summed
-      !        along xi into btp%qb_T, the first pass of the tensor-product
-      !        interpolation to quad points;
-      !    A) one thread per quad point: the second (eta) pass of the
-      !       interpolation from btp%qb_T, then: the physics at that point, combined
-      !       with the metric terms and stored as weighted coefficients of the
-      !       reference-element basis (psi, dpsi/dxi, dpsi/deta) in
-      !       btp%F_vol(Iq,:,:);
-      !    B1) one thread per (element, node row m, quad column iqx): the eta
-      !        pass of the test-function sum, into btp%qb_T (free once kernel A
-      !        has run): for each row r, A_r = sum_iqy psiy*F(r,1) + dpsiy*F(r,3)
-      !        and B_r = sum_iqy psiy*F(r,2);
-      !    B2) one thread per DOF node: the xi pass,
-      !        rhs(r) = sum_iqx psix*A_r + dpsix*B_r, written once per node (DG
-      !        nodes belong to exactly one element).
-      !  Separate kernels (rather than two vector loops in one gang) avoid the
-      !  block barrier between the phases and let kernel B run with far fewer
-      !  registers. F_vol has the quad-point index first so that neighbouring
-      !  threads in kernel A store to neighbouring addresses.
-      !
-      !  The physical gradient is dpsi/dx = dpsi/dxi*ksi_x + dpsi/deta*eta_x
-      !  + psi*zeta_x (likewise y, z), as in compute_tensor_product. Kernel A
-      !  folds the metric terms into the fluxes once per quad point, so kernel B
-      !  only needs the 1D basis tables (psiqx/psiqy, dpsiqx/dpsiqy) instead of
-      !  the metric terms or the large (npts, npoin_q) tsp%psih/dpsid* arrays.
+      !  Barotropic volume term (GPU), four kernels:
+      !    A0) interpolate qb_df along xi;  A) eta pass and physics at each quad point,
+      !    stored as coefficients of psi, dpsi/dxi, dpsi/deta in F_vol;
+      !    B1) eta pass of the projection;  B2) xi pass, one thread per node.
       !===========================================================================
       use mod_grid,      only: grid
       use mod_basis,     only: basis
@@ -353,8 +317,8 @@ contains
       botfr_l     = inp%botfr
       cd_l        = real(inp%cd_mlswe)
       alpha_bot_l = real(init%alpha_mlswe(inp%nlayers))
-      has_w       = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
-      ape_l       = ape_on        ! Chen APE: column sum of the layer forces (mod_ape)
+      has_w       = (inp%nvar_btp == 5) ! sphere: w carried
+      ape_l       = ape_on              ! Chen APE
 
       !$acc data present(init, tsp, btp, G%intma, G%intma_dg_quad, ape_force_btp,   &
       !$acc               rhs_btp, qb_df,                                            &
@@ -373,15 +337,10 @@ contains
       !$acc               btp%uvb_ave, btp%btp_mass_flux_ave, btp%ope2_ave,        &
       !$acc               btp%bcl_H, btp%bcl_flux, btp%bcl_btp_flux, btp%pbq)
 
-      ! Abort with element/rank diagnostics rather than SIGFPE-ing on ub=udp/dp
-      ! below if the barotropic depth has gone negative or NaN (e.g. interface
-      ! outcropping near steep topography feeding through into qb_df).
+      ! Thickness check (off: host sync each substep)
       ! call check_btp_thickness(b, G, inp, qb_df, 'create_rhs_btp_volume_qdf_qp_gpu')
 
-      ! ---- Kernel A0: interpolate qb_df along xi --------------------------------
-      ! qb_T(k,v) = sum_n psiqx(n,iqx) * qb_df(v, node(n,m)) for each element,
-      ! node row m and quad column iqx; k runs iqx fastest so that neighbouring
-      ! threads store to neighbouring addresses.
+      ! Kernel A0: interpolate qb_df along xi
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
       !$acc   firstprivate(nelem_l, nglx_l, ngly_l, nqx_l, has_w)                    &
       !$acc   private(Iq0, I, n, k, hi, dp, dpp, udp, vdp, wdp)
@@ -410,7 +369,7 @@ contains
       end do
       !$acc end parallel loop
 
-      ! ---- Kernel A: physics at each quad point (one thread per point) --------
+      ! Kernel A: physics at each quad point
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
       !$acc   firstprivate(nelem_l, botfr_l, cd_l, alpha_bot_l, has_w, ape_l,      &
       !$acc                ngly_l, nqx_l, nqy_l)                                    &
@@ -427,14 +386,11 @@ contains
          do iqy = 1, nqy_l
          do iqx = 1, nqx_l
 
-            ! (iqx, iqy): position of this quad point in the element; indexq_e
-            ! runs iqx fastest, matching compute_tensor_product.
             Iq  = G%intma_dg_quad(iqx, iqy, 1, ie)
 
             dp = 0.0;  dpp = 0.0;  udp = 0.0;  vdp = 0.0;  wdp = 0.0
 
-            ! Barotropic state at the quad point: second (eta) pass of the
-            ! tensor-product interpolation, from kernel A0's xi sums.
+            ! Barotropic state: eta pass of the interpolation
             k0 = iqx + (ie - 1)*nqx_l*ngly_l
             !$acc loop seq
             do m = 1, ngly_l
@@ -447,7 +403,7 @@ contains
                if (has_w) wdp = wdp + hi * btp%qb_T(k, 5)
             end do
 
-            ! Load BCL layer integrals precomputed once per RK stage.
+            ! Layer coefficients of this sub-cycle
             H_b     = btp%bcl_H(Iq)
             sum_up2 = btp%bcl_flux(1,1,Iq)
             sum_uv  = btp%bcl_flux(1,2,Iq)
@@ -472,8 +428,7 @@ contains
             wq = tsp%wjac(Iq)
             ub = udp / dp;  vb = vdp / dp;  wb = wdp / dp
 
-            ! 3D Coriolis vector (f * r̂); reduces to the f-plane pair (0,0,f) on
-            ! cartesian since kvector=(0,0,1) there — see wind_stress_coriolis.
+            ! Coriolis vector f r_hat ((0,0,f) on Cartesian)
             cfx = init%coriolis_3d_quad(1, Iq)
             cfy = init%coriolis_3d_quad(2, Iq)
             cfz = init%coriolis_3d_quad(3, Iq)
@@ -489,8 +444,7 @@ contains
                tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
             end if
 
-            ! Source terms (3D Coriolis cross-product -f×p*u; reduces exactly to
-            ! the old f-plane form on cartesian since cfx=cfy=0 and wdp=0 there).
+            ! Sources: Coriolis, wind, bottom stress, bottom slope
             sc_x = -(cfy*wdp - cfz*vdp)                                  &
                + gravity * (init%tau_wind(1, Iq) - tb_u)                 &
                - gravity * dp * init%grad_zbot_quad(1, Iq)
@@ -507,7 +461,7 @@ contains
             qvu = ub * vdp + ope * sum_vu
             qv  = vb * vdp + ope * sum_vp2
 
-            ! Time-average accumulators (each Iq is unique per gang — no race).
+            ! Time-average accumulators
             btp%H_ave(Iq)    = btp%H_ave(Iq)    + Hq
             btp%Qu_ave(1,Iq) = btp%Qu_ave(1,Iq) + qu
             btp%Qu_ave(2,Iq) = btp%Qu_ave(2,Iq) + quv
@@ -523,7 +477,7 @@ contains
             btp%uvb_ave(1,Iq)           = btp%uvb_ave(1,Iq)           + ub
             btp%uvb_ave(2,Iq)           = btp%uvb_ave(2,Iq)           + vb
 
-            ! Sphere-only: z-momentum flux/source terms and their time averages.
+            ! Sphere: z-momentum fluxes and sources
             sc_z = 0.0;  quz = 0.0;  qvz = 0.0;  qwu = 0.0;  qwv = 0.0;  qw = 0.0
             if (has_w) then
                sc_z = -(cfx*vdp - cfy*udp)                                &
@@ -546,8 +500,7 @@ contains
                btp%uvb_ave(3,Iq)           = btp%uvb_ave(3,Iq)           + wb
             end if
 
-            ! Metric terms at this quad point (zeta_* and the z components are
-            ! only used on sphere_hex; zero otherwise).
+            ! Metric terms (z parts: sphere only)
             kx = mt%ksiq_x(iqx, iqy, 1, ie);  ky = mt%ksiq_y(iqx, iqy, 1, ie)
             ex = mt%etaq_x(iqx, iqy, 1, ie);  ey = mt%etaq_y(iqx, iqy, 1, ie)
             kz = 0.0;  ez = 0.0;  zx = 0.0;  zy = 0.0;  zz = 0.0
@@ -564,9 +517,7 @@ contains
                sc_z = sc_z + ape_force_btp(3, Iq)
             end if
 
-            ! Weighted coefficients of psi (j=1), dpsi/dxi (j=2) and dpsi/deta
-            ! (j=3) for each equation row at this quad point. With source S and
-            ! flux F = (Fx, Fy, Fz): j=1 is S + zeta.F, j=2 is ksi.F, j=3 is eta.F.
+            ! Coefficients of psi (S + zeta.F), dpsi/dxi (ksi.F), dpsi/deta (eta.F)
             btp%F_vol(Iq,1,1) = wq*(zx*udp + zy*vdp + zz*wdp)
             btp%F_vol(Iq,1,2) = wq*(kx*udp + ky*vdp + kz*wdp)
             btp%F_vol(Iq,1,3) = wq*(ex*udp + ey*vdp + ez*wdp)
@@ -585,10 +536,7 @@ contains
       end do
       !$acc end parallel loop
 
-      ! ---- Kernel B1: eta pass of the test-function sum ------------------------
-      ! For each element, node row m and quad column iqx (same index k as A0):
-      !   qb_T(k,2r-1) = sum_iqy psiqy(m,iqy)*F_vol(Iq,r,1) + dpsiqy(m,iqy)*F_vol(Iq,r,3)
-      !   qb_T(k,2r)   = sum_iqy psiqy(m,iqy)*F_vol(Iq,r,2)
+      ! Kernel B1: eta pass of the projection
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
       !$acc   firstprivate(nelem_l, ngly_l, nqx_l, nqy_l, has_w)                     &
       !$acc   private(Iq, ijq, k, iqy, py, dpy, a1, a2, a3, a4, b1, b2, b3, b4)
@@ -624,8 +572,7 @@ contains
       end do
       !$acc end parallel loop
 
-      ! ---- Kernel B2: xi pass, one thread per DOF node -------------------------
-      ! No atomics: each DG node belongs to exactly one element.
+      ! Kernel B2: xi pass
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
       !$acc   firstprivate(nelem_l, nglx_l, nqx_l, ngly_l, has_w)                    &
       !$acc   private(I, k, k0, iqx, px, dpx, r1, r2, r3, r4)
@@ -659,13 +606,7 @@ contains
 
    subroutine create_rhs_btp_volume_qdf_qp(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
       !===========================================================================
-      !  Barotropic volume term, CPU (the GPU version is create_rhs_btp_volume_qdf_qp_gpu).
-      !  Over-integrated (2N+1 quadrature points per direction), sum-factorised: the
-      !  nodes -> quadrature-point interpolation and the projection onto the test
-      !  functions are done one direction at a time per element (psiqx/psiqy,
-      !  dpsiqx/dpsiqy) instead of with the 25-term tensor tables.
-      !  BCL layer integrals (H_b, sum_up2, etc.) are precomputed once per RK stage by
-      !  btp_bcl_coeffs_qdf into btp%bcl_* arrays.
+      !  Barotropic volume term (CPU), over-integrated and sum-factorised
       !===========================================================================
       use mod_grid,      only: grid
       use mod_basis,     only: basis
@@ -700,10 +641,9 @@ contains
       integer :: I, Iq, ie, n, m, kq, lq, neq, nvb
       real    :: e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z
       real    :: F(3,4), S(4)
-      ! Element work arrays: automatic (stack), sized by the basis; no allocation.
-      real :: V(inp%nvar_btp, b%nglx, b%ngly), T(inp%nvar_btp, b%nqx, b%ngly), Qd(inp%nvar_btp, b%nqx, b%nqy)
-      real :: Ge(4, b%nqx, b%nqy), Gn(4, b%nqx, b%nqy), Gc(4, b%nqx, b%nqy)
-      real :: Ae(4, b%nqx, b%ngly), An(4, b%nqx, b%ngly)
+      real :: V(inp%nvar_btp, b%nglx, b%ngly), T(inp%nvar_btp, b%nqx, b%ngly), Qd(inp%nvar_btp, b%nqx, b%nqy)   ! state: nodes, after x, quad points
+      real :: Ge(4, b%nqx, b%nqy), Gn(4, b%nqx, b%nqy), Gc(4, b%nqx, b%nqy)   ! weighted xi, eta and node terms
+      real :: Ae(4, b%nqx, b%ngly), An(4, b%nqx, b%ngly)                      ! after the y contraction
       integer :: npts_l, botfr_l
       real    :: cd_l, alpha_bot_l
       logical :: has_w, ape_l
@@ -712,15 +652,13 @@ contains
       botfr_l     = inp%botfr
       cd_l        = real(inp%cd_mlswe)
       alpha_bot_l = real(init%alpha_mlswe(inp%nlayers))
-      has_w       = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
-      ape_l       = ape_on        ! Chen APE: column sum of the layer forces (mod_ape)
+      has_w       = (inp%nvar_btp == 5) ! sphere: w carried
+      ape_l       = ape_on              ! Chen APE
 
 
       rhs_btp = 0.0
 
-      ! Abort with element/rank diagnostics rather than SIGFPE-ing on ub=udp/dp
-      ! below if the barotropic depth has gone negative or NaN (e.g. interface
-      ! outcropping near steep topography feeding through into qb_df).
+      ! Thickness check (off: host sync each substep)
       ! call check_btp_thickness(b, G, inp, qb_df, 'create_rhs_btp_volume_qdf_qp')
 
       nvb = inp%nvar_btp
@@ -729,14 +667,14 @@ contains
 
       do ie = 1, G%nelem
 
-         ! Load the nodal values of the element
+         ! Nodal values
          do m = 1, b%ngly
             do n = 1, b%nglx
                V(:, n, m) = qb_df(1:nvb, G%intma(n, m, 1, ie))
             end do
          end do
 
-         ! Interpolate to the quadrature points in x
+         ! Interpolate in x
          T = 0.0
          do m = 1, b%ngly
             do kq = 1, b%nqx
@@ -766,7 +704,7 @@ contains
                wdp = 0.0
                if (has_w) wdp = Qd(5, kq, lq)
 
-               ! Load BCL layer integrals precomputed once per RK stage.
+               ! Layer coefficients of this sub-cycle
                H_b     = btp%bcl_H(Iq)
                sum_up2 = btp%bcl_flux(1,1,Iq)
                sum_uv  = btp%bcl_flux(1,2,Iq)
@@ -791,8 +729,7 @@ contains
                wq = tsp%wjac(Iq)
                ub = udp / dp;  vb = vdp / dp;  wb = wdp / dp
 
-               ! 3D Coriolis vector (f * r̂); reduces to the f-plane pair (0,0,f) on
-               ! cartesian since kvector=(0,0,1) there — see wind_stress_coriolis.
+               ! Coriolis vector f r_hat ((0,0,f) on Cartesian)
                cfx = init%coriolis_3d_quad(1, Iq)
                cfy = init%coriolis_3d_quad(2, Iq)
                cfz = init%coriolis_3d_quad(3, Iq)
@@ -808,8 +745,7 @@ contains
                   tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
                end if
 
-               ! Source terms (3D Coriolis cross-product -f×p*u; reduces exactly to
-               ! the old f-plane form on cartesian since cfx=cfy=0 and wdp=0 there).
+               ! Sources: Coriolis, wind, bottom stress, bottom slope
                sc_x = -(cfy*wdp - cfz*vdp)                                  &
                   + gravity * (init%tau_wind(1, Iq) - tb_u)                 &
                   - gravity * dp * init%grad_zbot_quad(1, Iq)
@@ -842,7 +778,7 @@ contains
                btp%uvb_ave(1,Iq)           = btp%uvb_ave(1,Iq)           + ub
                btp%uvb_ave(2,Iq)           = btp%uvb_ave(2,Iq)           + vb
 
-               ! Sphere-only: z-momentum flux/source terms and their time averages.
+               ! Sphere: z-momentum fluxes and sources
                sc_z = 0.0;  quz = 0.0;  qvz = 0.0;  qwu = 0.0;  qwv = 0.0;  qw = 0.0
                if (has_w) then
                   sc_z = -(cfx*vdp - cfy*udp)                                &
@@ -871,9 +807,7 @@ contains
                   sc_z = sc_z + ape_force_btp(3, Iq)
                end if
 
-               ! Weak-form weights at this point: grad(psi_J).F = h_e (grad xi.F) +
-               ! h_n (grad eta.F) + hi (zeta.F); store w*(...) for the factorised
-               ! projection.
+               ! Weighted xi, eta and node terms for the projection
                wq  = mt%jacq(kq, lq, 1, ie)
                e_x = mt%ksiq_x(kq,lq,1,ie);  e_y = mt%ksiq_y(kq,lq,1,ie);  e_z = mt%ksiq_z(kq,lq,1,ie)
                n_x = mt%etaq_x(kq,lq,1,ie);  n_y = mt%etaq_y(kq,lq,1,ie);  n_z = mt%etaq_z(kq,lq,1,ie)
@@ -900,8 +834,7 @@ contains
             end do
          end do
 
-         ! Projection onto the test functions, one direction at a time.
-         ! Contract over y: dHde and dHdc Terms with psiqy, dHdn Terms with dpsiqy
+         ! Projection onto the test functions: contract over y
          Ae = 0.0
          An = 0.0
          do lq = 1, b%nqy
@@ -912,7 +845,7 @@ contains
             end do
          end do
 
-         ! Contract over x: dHde Terms with dpsiqx, dHdn and dHdc Terms with psiqx
+         ! Contract over x
          do m = 1, b%ngly
             do n = 1, b%nglx
                I = G%intma(n, m, 1, ie)
@@ -928,22 +861,8 @@ contains
 
    subroutine create_btp_fluxes_qdf_gpu(G, b, inp, mf, init, btp, rhs_btp, qb, qprime_df)
       !===========================================================================
-      !  Face flux contribution to the barotropic RHS (Riemann solver).
-      !
-      !  GPU parallelism, two kernels:
-      !    1. one thread per (face, quadrature point): Riemann flux, stored
-      !       weighted in btp%flux_face_q; the inner loops (basis nodes n,
-      !       layers k) are sequential within the thread.
-      !    2. one thread per (face, face node): sums the quad-point fluxes
-      !       against psiq and scatters them to rhs_btp.  Scattering from
-      !       kernel 1 made the nq threads of a face atomically update the
-      !       same ngl nodes at once.
-      !
-      !  Race conditions:
-      !    rhs_btp(m,I): corner nodes are shared by two faces of an
-      !      element — !$acc atomic update in kernel 2.
-      !    btp%*_face_ave(iquad,iface) and flux_face_q: each (iquad,iface)
-      !      pair is touched by exactly one thread — no atomics needed.
+      !  Barotropic face term (GPU): 1. flux per (face, quad point) into flux_face_q;
+      !  2. projection per (face, face node), atomic at corner nodes
       !===========================================================================
       use mod_basis,     only: basis
       use mod_grid,      only: grid
@@ -985,16 +904,14 @@ contains
       real    :: s_pb, s_u, s_v, s_w
       logical :: has_w
 
-      ! Capture derived-type scalars before the parallel region so they are
-      ! available as firstprivate values inside the GPU kernel.
-      integer :: ngl_f, nq_f, nlayers_f, nface_f
+      integer :: ngl_f, nq_f, nlayers_f, nface_f   ! scalar copies
       real    :: dry_cutoff_f
       ngl_f     = b%ngl
       nq_f      = b%nq
       nlayers_f = inp%nlayers
       nface_f   = G%nface
-      dry_cutoff_f = inp%dry_cutoff   ! scalar copy: inp itself is not on the device
-      has_w     = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+      dry_cutoff_f = inp%dry_cutoff
+      has_w     = (inp%nvar_btp == 5) ! sphere: w carried
 
       !$acc data present(btp, rhs_btp, qb, qprime_df,                              &
       !$acc               G%face, G%face_type, G%intma,                             &
@@ -1039,7 +956,7 @@ contains
             nyl = mf%normal_vector_q(2, iquad, 1, iface)
             nzl = mf%normal_vector_q(3, iquad, 1, iface)
 
-            ! Project barotropic LEFT state
+            ! Left state
             qbl1 = 0.0;  qbl2 = 0.0;  qbl3 = 0.0;  qbl4 = 0.0;  qbl5 = 0.0
             pbl = 0.0
             !$acc loop seq
@@ -1054,7 +971,7 @@ contains
                pbl    = pbl    + hi * init%pbprime_df(I)
             end do
 
-            ! Project barotropic RIGHT state or apply boundary condition.
+            ! Right state or boundary condition
             if (er > 0) then
                qbr1 = 0.0;  qbr2 = 0.0;  qbr3 = 0.0;  qbr4 = 0.0;  qbr5 = 0.0
                pbr = 0.0
@@ -1121,7 +1038,7 @@ contains
             H_bcl_ql  = 0.0;  H_bcl_qr  = 0.0
             pprime_lk = 0.0;  pprime_rk = 0.0
 
-            ! Layer projection + flux accumulation
+            ! Layer contributions
             !$acc loop seq
             do k = 1, nlayers_f
 
@@ -1162,17 +1079,7 @@ contains
                   end if
                end if
 
-               ! Dry-cell protection, matching the volume/face BCL flux
-               ! routines. Thickness is CLAMPED (not zeroed) to a floor so
-               ! H_bcl_ql/qr's cumulative pprime bookkeeping stays continuous
-               ! across dry_cutoff; velocity is zeroed, which alone fully
-               ! suppresses this layer's Qu/Qv/Qw flux terms (each is a
-               ! product of two velocity components) regardless of the
-               ! floored thickness. Without this, a phantom contribution
-               ! would leak into btp%H_face_ave/Qu_face_ave/Qv_face_ave/
-               ! Qw_face_ave -- exactly the consistency targets the volume/
-               ! face routines' deficit-redistribution logic spreads onto
-               ! the wet layers.
+               ! Dry layer: floor thickness, zero velocity
                if (pkl < (gravity/init%alpha_mlswe(k)) * dry_cutoff_f) then
                   pkl = (gravity/init%alpha_mlswe(k)) * dry_cutoff_f
                   ukl = 0.0;  vkl = 0.0;  wkl = 0.0
@@ -1225,7 +1132,7 @@ contains
 
             H_bcl_q = one_eta2 * H_bcl_q
 
-            ! Time-average accumulators — (iquad,iface) unique per gang×seq step.
+            ! Time-average accumulators
             btp%btp_mass_flux_face_ave(1,iquad,iface) = btp%btp_mass_flux_face_ave(1,iquad,iface) + flux_edge_x
             btp%btp_mass_flux_face_ave(2,iquad,iface) = btp%btp_mass_flux_face_ave(2,iquad,iface) + flux_edge_y
             btp%H_face_ave(iquad,iface)    = btp%H_face_ave(iquad,iface)    + H_bcl_q
@@ -1292,8 +1199,7 @@ contains
       end do  ! ifq
       !$acc end parallel loop
 
-      ! RHS scatter: one thread per (face, face node).  The left and right
-      ! nodes get the same sum with opposite signs.
+      ! Store RHS: left and right sides
       !$acc parallel loop async(1) gang vector                                               &
       !$acc   private(iface, n, el, er, I, iquad, ifq, hi, s_pb, s_u, s_v, s_w)    &
       !$acc   firstprivate(has_w)
@@ -1352,21 +1258,7 @@ contains
 
    subroutine create_btp_fluxes_qdf(G, b, inp, mf, init, btp, rhs_btp, qb, qprime_df)
       !===========================================================================
-      !  CPU version of create_btp_fluxes_qdf_gpu (used when inp%lgpu_kernels is false).
-      !  Same physics, one face at a time with its node indices cached
-      !  once per face; the GPU version instead runs one thread per (face,
-      !  quadrature point) and looks the indices up where they are used.
-      !
-      !  Face flux contribution to the barotropic RHS (Riemann solver).
-      !
-      !  GPU parallelism: one gang per face.  The quadrature loop (iquad) and all
-      !  inner loops (basis nodes n, layers k) are sequential within the gang,
-      !  which avoids intra-gang atomics on nodes shared by adjacent iquad points.
-      !
-      !  Race conditions:
-      !    rhs_btp(m,I): multiple faces share boundary nodes — !$acc atomic update.
-      !    btp%*_face_ave(iquad,iface): each (iquad,iface) pair is touched by
-      !      exactly one gang×sequential-step — no atomics needed.
+      !  Barotropic face term (CPU), one face at a time
       !===========================================================================
       use mod_basis,     only: basis
       use mod_grid,      only: grid
@@ -1409,14 +1301,12 @@ contains
       integer, dimension(b%ngl) :: I_l, I_r
       logical :: has_w
 
-      ! Capture derived-type scalars before the parallel region so they are
-      ! available as firstprivate values inside the GPU kernel.
-      integer :: ngl_f, nq_f, nlayers_f, nface_f
+      integer :: ngl_f, nq_f, nlayers_f, nface_f   ! scalar copies
       ngl_f     = b%ngl
       nq_f      = b%nq
       nlayers_f = inp%nlayers
       nface_f   = G%nface
-      has_w     = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+      has_w     = (inp%nvar_btp == 5) ! sphere: w carried
 
       !$acc data present(btp, rhs_btp, qb, qprime_df,                              &
       !$acc               G%face, G%face_type, G%intma,                             &
@@ -1454,7 +1344,7 @@ contains
          el = G%face(7, iface)
          er = G%face(8, iface)
 
-         ! Precompute node indices once per face; reused across all iquad iterations.
+         ! Node indices of the face
          !$acc loop seq
          do n = 1, ngl_f
             il = mf%imapl(1,n,1,iface)
@@ -1485,7 +1375,7 @@ contains
                hi_c(n) = b%psiq(n, iquad)
             end do
 
-            ! Project barotropic LEFT state
+            ! Left state
             qbl(1) = 0.0;  qbl(2) = 0.0;  qbl(3) = 0.0;  qbl(4) = 0.0;  qbl(5) = 0.0
             pbl = 0.0
             !$acc loop seq
@@ -1500,7 +1390,7 @@ contains
                pbl    = pbl    + hi * init%pbprime_df(I)
             end do
 
-            ! Project barotropic RIGHT state or apply boundary condition.
+            ! Right state or boundary condition
             if (er > 0) then
                qbr(1) = 0.0;  qbr(2) = 0.0;  qbr(3) = 0.0;  qbr(4) = 0.0;  qbr(5) = 0.0
                pbr = 0.0
@@ -1567,7 +1457,7 @@ contains
             H_bcl_ql  = 0.0;  H_bcl_qr  = 0.0
             pprime_lk = 0.0;  pprime_rk = 0.0
 
-            ! Layer projection + flux accumulation
+            ! Layer contributions
             !$acc loop seq
             do k = 1, nlayers_f
 
@@ -1608,17 +1498,7 @@ contains
                   end if
                end if
 
-               ! Dry-cell protection, matching the volume/face BCL flux
-               ! routines. Thickness is CLAMPED (not zeroed) to a floor so
-               ! H_bcl_ql/qr's cumulative pprime bookkeeping stays continuous
-               ! across dry_cutoff; velocity is zeroed, which alone fully
-               ! suppresses this layer's Qu/Qv/Qw flux terms (each is a
-               ! product of two velocity components) regardless of the
-               ! floored thickness. Without this, a phantom contribution
-               ! would leak into btp%H_face_ave/Qu_face_ave/Qv_face_ave/
-               ! Qw_face_ave -- exactly the consistency targets the volume/
-               ! face routines' deficit-redistribution logic spreads onto
-               ! the wet layers.
+               ! Dry layer: floor thickness, zero velocity
                if (pkl < (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff) then
                   pkl = (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff
                   ukl = 0.0;  vkl = 0.0;  wkl = 0.0
@@ -1671,7 +1551,7 @@ contains
 
             H_bcl_q = one_eta2 * H_bcl_q
 
-            ! Time-average accumulators — (iquad,iface) unique per gang×seq step.
+            ! Time-average accumulators
             btp%btp_mass_flux_face_ave(1,iquad,iface) = btp%btp_mass_flux_face_ave(1,iquad,iface) + flux_edge_x
             btp%btp_mass_flux_face_ave(2,iquad,iface) = btp%btp_mass_flux_face_ave(2,iquad,iface) + flux_edge_y
             btp%H_face_ave(iquad,iface)    = btp%H_face_ave(iquad,iface)    + H_bcl_q
@@ -1730,7 +1610,7 @@ contains
             wq_flux_v  = wq * flux_v
             wq_flux_w  = wq * flux_w
 
-            ! RHS scatter — atomics: multiple faces share boundary nodes.
+            ! Store RHS: left and right sides
             !$acc loop seq
             do n = 1, ngl_f
                hi = hi_c(n)

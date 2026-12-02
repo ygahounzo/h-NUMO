@@ -16,17 +16,8 @@ module mod_laplacian_quad
 contains
 
    !----------------------------------------------------------------------!
-   !>@brief One-time startup diagnostic: scans every element in the mesh
-   !> (across all ranks) for the smallest element-edge-based filter width
-   !> Delta = min(dx_len, dy_len)/(N+1) -- same convention as the paper's
-   !> Delta_bar before Eq. 6 -- and reports the resulting explicit
-   !> diffusive-CFL ceiling A_H <= Delta^2/(16*dt) for both the BCL and BTP
-   !> viscous operators.  This is the actual visc_mlswe ceiling for THIS
-   !> mesh: the domain-average element size is not representative when the
-   !> mesh has non-uniform element quality (e.g. sphere_ico), and exceeding
-   !> the ceiling at even a single worst-case element causes a fast, violent
-   !> linear blow-up localized at that element -- as opposed to running out
-   !> of (nonlinear, slower) dissipation for a wave-breaking event.
+   !>@brief Startup diagnostic: explicit viscosity ceiling A_H <= Delta^2/(16 dt) for the
+   !> BCL and BTP steps, with Delta = min(dx, dy)/(N+1) of the smallest element
    !----------------------------------------------------------------------!
    subroutine diagnose_min_grid_scale(G, b, tsp, inp)
 
@@ -130,11 +121,11 @@ contains
       real    :: A_H_btp, visc_btp_l
       logical :: has_w
 
-      has_w = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+      has_w = (inp%nvar_btp == 5) ! sphere: w carried
 
       !$acc data create(Uk, graduv)
 
-      ! Compute barotropic velocity — qb_df lives on device during the BTP loop.
+      ! Barotropic velocity
       !$acc parallel loop present(Uk, qb_df) firstprivate(has_w)
       do I = 1, G%npoin
          Uk(1,I) = qb_df(3,I) / qb_df(1,I)
@@ -143,7 +134,7 @@ contains
       end do
       !$acc end parallel loop
 
-      ! Velocity gradient at the nodes: GPU and CPU versions, chosen by inp%lgpu_kernels
+      ! Velocity gradient at the nodes
       if (inp%lgpu_kernels) then
          call btp_compute_gradient_uv_gpu(G, inp, b, mt, graduv, Uk)
       else
@@ -154,17 +145,8 @@ contains
       if (inp%C_smag > 0.0) &
          call btp_compute_nu_smag(G, inp, btp, tsp, graduv)
 
-      ! Accumulate the graduv time-average, and write pbprime_visc_scaled/
-      ! btp_dpp_graduvw_scaled = A_H×(pbprime_visc/btp_dpp_graduvw), A_H =
-      ! (visc + nu_smag), for correct ∇·(A_H×Δp×∇u) with {A_H×Δp} face
-      ! averaging.  Writing into separate _scaled fields (rather than
-      ! mutating pbprime_visc/btp_dpp_graduvw in place) avoids needing to
-      ! restore them afterward -- those are shared fields, fixed for the
-      ! whole BTP sub-step loop by btp_bcl_coeffs_qdf, so corrupting them
-      ! here would corrupt every subsequent BTP sub-stage this BCL step.
-      ! When C_smag=0, A_H≡visc_mlswe is a true spatial constant and this is
-      ! a no-op relative to scaling rhs_btp_visc afterward instead; it
-      ! matters once nu_smag varies in space.
+      ! Average graduv; scaled copies A_H*pbprime_visc, A_H*btp_dpp_graduvw with
+      ! A_H = visc + nu_smag (the originals are fixed for the sub-cycle)
       nw_btp_l = inp%ngraduvw_var
       visc_btp_l = inp%visc_mlswe
       !$acc parallel loop gang present(btp, graduv, btp%pbprime_visc, btp%pbprime_visc_scaled, &
@@ -194,7 +176,7 @@ contains
 
       call btp_lap_create_precommunicator(G, b, mf, init, par, btp, ref, mpic, graduv, inp%ngraduvw_var)
 
-      ! Volume Laplacian: GPU and CPU versions, chosen by inp%lgpu_kernels
+      ! Volume Laplacian
       if (inp%lgpu_kernels) then
          call btp_compute_laplacian_qp_gpu(G, inp, b, btp, mt, tsp, rhs_btp_visc, graduv)
       else
@@ -204,16 +186,13 @@ contains
 
       call create_rhs_lap_postcommunicator_df(G, inp, b, mf, par, btp, ref, mpic, tsp, rhs_btp_visc, inp%nvar_btp-2)
 
-      ! rhs_btp_visc stays on device; read by the SSPRK GPU kernel in the caller.
       !$acc end data
 
    end subroutine btp_create_laplacian
 
    subroutine btp_compute_gradient_uv_gpu(G, inp, b, mt, graduv, Uk)
 
-      ! Barotropic velocity gradient at the nodes (GPU). Same algorithm as the CPU
-      ! version: each node reads its xi row (dpsix), its eta column (dpsiy) and, on the
-      ! sphere, itself (zeta); one thread per node, no shared writes.
+      ! Barotropic velocity gradient at the nodes (GPU)
 
       use mod_grid,    only: grid
       use mod_input,   only: input
@@ -235,7 +214,7 @@ contains
       real    :: dU_e(3), dU_n(3), dU(3,3)
       logical :: has_w
 
-      has_w   = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+      has_w   = (inp%nvar_btp == 5) ! sphere: w carried
       nv      = inp%nvar_btp - 2
       nelem_l = G%nelem
       nglx_l  = b%nglx
@@ -311,10 +290,7 @@ contains
 
    subroutine btp_compute_gradient_uv_cpu(G, inp, b, mt, graduv, Uk)
 
-      ! Barotropic velocity gradient at the nodes (CPU). At the GLL nodes the basis is 1
-      ! at its own node and 0 at the others, so only the node's xi row (dpsix), its eta
-      ! column (dpsiy) and, on the sphere, the node itself (zeta) contribute. Same
-      ! result as the nodal tables of the GPU version, to round-off.
+      ! Barotropic velocity gradient at the nodes (CPU): xi row, eta column, zeta term
 
       use mod_grid,    only: grid
       use mod_input,   only: input
@@ -336,7 +312,7 @@ contains
       real    :: dU_e(3), dU_n(3), dU(3,3)
       logical :: has_w
 
-      has_w = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+      has_w = (inp%nvar_btp == 5) ! sphere: w carried
       nv    = inp%nvar_btp - 2
 
       graduv = 0.0
@@ -389,10 +365,7 @@ contains
 
    subroutine btp_compute_laplacian_qp_cpu(G, inp, b, btp, mt, tsp, rhs_btp_visc, grad_dpuvp)
 
-      ! Barotropic Laplacian volume term at the nodes (CPU). The viscous flux at each
-      ! node is projected onto the test functions along its xi row (dHde), its eta
-      ! column (dHdn) and, on the sphere, at the node itself (dHdc). Same result as the
-      ! nodal tables of the GPU version, to round-off.
+      ! Barotropic Laplacian volume term at the nodes (CPU)
 
       use mod_grid,      only: grid
       use mod_input,     only: input
@@ -418,7 +391,7 @@ contains
       real    :: e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z
       logical :: has_w
 
-      has_w = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+      has_w = (inp%nvar_btp == 5) ! sphere: w carried
       nv    = inp%nvar_btp - 2
       nw    = inp%ngraduvw_var
 
@@ -510,27 +483,18 @@ contains
       real    :: A_H_bcl, visc_bcl_l
       logical :: has_w
 
-      has_w = (inp%nvar_bcl == 4) ! w (vertical momentum) is only carried on sphere_hex
+      has_w = (inp%nvar_bcl == 4) ! sphere: w carried
       nw_bcl_l  = inp%ngraduvw_var
       nlayers_l = inp%nlayers
       npoin_l   = G%npoin
       visc_bcl_l = inp%visc_mlswe
 
-      ! rhs_lap is created on device; all kernels run GPU-to-GPU.
       !$acc data create(rhs_lap)
 
-      ! Smagorinsky eddy viscosity -- must run before the scaling below, which
-      ! reads bcl%nu_smag; only depends on the already-stable btp%graduvb_ave
-      ! (BTP sub-stepping for this stage has already completed) and the raw
-      ! (unscaled) dpprime_visc/dpp_graduvw.
+      ! Smagorinsky eddy viscosity (before the scaling below)
       if (inp%C_smag > 0.0) call bcl_compute_nu_smag(G, inp, btp, bcl, tsp)
 
-      ! Write dpprime_visc_scaled/dpp_graduvw_scaled = A_H*(dpprime_visc/dpp_graduvw),
-      ! A_H = (visc + nu_smag), for correct ∇·(A_H×Δp×∇u) with {A_H×Δp} face
-      ! averaging (DG-correct form, same as btp_create_laplacian).  Writing into
-      ! separate _scaled fields avoids mutating the shared dpprime_visc/dpp_graduvw
-      ! in place.  When C_smag=0, A_H≡visc_mlswe is a true spatial constant and
-      ! this is a no-op relative to scaling rhs_lap afterward instead.
+      ! Scaled copies A_H*dpprime_visc, A_H*dpp_graduvw, A_H = visc + nu_smag
       !$acc parallel loop gang collapse(2) &
       !$acc    present(bcl%dpprime_visc, bcl%dpprime_visc_scaled, bcl%dpp_graduvw, &
       !$acc             bcl%dpp_graduvw_scaled, bcl%nu_smag) &
@@ -547,18 +511,14 @@ contains
       end do
       !$acc end parallel loop
 
-      ! Pre-comm GPU pack reads the scaled dpp_graduvw/dpprime_visc from device,
-      ! so the DG-correct {A_H×Δp} face averaging is consistent across MPI
-      ! boundaries too.
+      ! MPI exchange of the scaled fields
       call bcl_lap_create_precommunicator(G, inp, b, mf, par, ref, mpic, bcl%dpp_graduvw_scaled, bcl%dpprime_visc_scaled)
       call bcl_compute_laplacian(G, inp, b, btp, bcl, tsp, rhs_lap)
       call bcl_create_rhs_laplacian_flux(G, inp, b, mf, btp, bcl, tsp, rhs_lap)
-      ! CPU mpi_waitall inside post-comm, followed by GPU unpack + GPU face scatter.
+      ! MPI face terms
       call bcl_create_rhs_lap_postcommunicator_df(G, inp, b, mf, par, btp, ref, mpic, tsp, rhs_lap)
 
-      ! GPU: apply mass-inverse scaling while rhs_lap is still on device.
-      ! Viscosity is already baked into rhs_lap via the pre-scaled dpprime_visc/
-      ! dpp_graduvw above.
+      ! M^-1
       !$acc kernels present(rhs_lap, mt%massinv)
       do k = 1, inp%nlayers
          rhs_lap(1,:,k) = mt%massinv(:)*rhs_lap(1,:,k)
@@ -595,9 +555,7 @@ contains
       npts_f  = b%npts
       nelem_f = G%nelem
 
-      ! One gang per element.  Accumulate into gang-private lap_q_loc, then
-      ! scatter once to global lap_q.  DG nodes belong to exactly one element
-      ! so the scatter is a direct assignment — no atomics, no races.
+      ! One gang per element
       !$acc parallel loop gang private(lap_q_loc, qq, wq, Iq, I, ip, ijq) &
       !$acc    present(tsp%wjac_df, tsp%index_df, tsp%index_df_elt,        &
       !$acc            tsp%dpsidx_df, tsp%dpsidy_df,                        &
@@ -629,7 +587,6 @@ contains
             end do
          end do
 
-         ! index_df(ip, Iq) is element-local: same for any Iq in element ie.
          Iq = tsp%index_df_elt(1, ie)
          !$acc loop seq
          do ip = 1, npts_f
@@ -645,12 +602,8 @@ contains
 
    subroutine btp_compute_laplacian_qp_gpu(G, inp, b, btp, mt, tsp, rhs_btp_visc, grad_dpuvp)
 
-      ! Barotropic Laplacian volume term at the nodes (GPU), in gather form:
-      ! 1. each node stores its weighted contravariant viscous fluxes (xi, eta, zeta)
-      !    in btp%lap_flux_df;
-      ! 2. each node collects its xi row (dHde), its eta column (dHdn) and its own
-      !    zeta term (dHdc). One thread per node and no shared writes, so no atomics.
-      ! Same projection as the CPU version (which adds along rows and columns instead).
+      ! Barotropic Laplacian volume term at the nodes (GPU): 1. nodal fluxes,
+      ! 2. each node sums its row, column and zeta term
 
       use mod_grid,      only: grid
       use mod_input,     only: input
@@ -676,14 +629,14 @@ contains
       real    :: e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z
       logical :: has_w
 
-      has_w   = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+      has_w   = (inp%nvar_btp == 5) ! sphere: w carried
       nv      = inp%nvar_btp - 2
       nw      = inp%ngraduvw_var
       nelem_l = G%nelem
       nglx_l  = b%nglx
       ngly_l  = b%ngly
 
-      ! 1. Weighted contravariant fluxes lap_flux_df(direction, component, node)
+      ! 1. Weighted contravariant fluxes
       !$acc parallel loop gang vector collapse(3)                                       &
       !$acc    present(G%intma, tsp%wjac_df, btp%pbprime_visc_scaled,                    &
       !$acc            btp%btp_dpp_graduvw_scaled, grad_dpuvp, btp%lap_flux_df,          &
@@ -733,7 +686,7 @@ contains
       end do
       !$acc end parallel loop
 
-      ! 2. Each node collects its row (dHde), column (dHdn) and own zeta term (dHdc)
+      ! 2. Row, column and zeta term of each node
       !$acc parallel loop gang vector collapse(3)                                       &
       !$acc    present(G%intma, b%dpsix, b%dpsiy, btp%lap_flux_df, rhs_btp_visc)         &
       !$acc    private(Iq, I, l, iv, r) firstprivate(nv, nglx_l, ngly_l)
@@ -771,10 +724,7 @@ contains
 
    end subroutine btp_compute_laplacian_qp_gpu
 
-   ! Compute Smagorinsky eddy viscosity ν_s = (C_s·Δ)²·|S| at every BCL DOF node.
-   ! Uses the velocity gradient already assembled in bcl%dpp_graduvw by the
-   ! pre-communicator phase.  Δ² = tsp%delta_sq_df (element area per DOF).
-   ! Result written to bcl%nu_smag (device-resident).
+   ! Smagorinsky viscosity nu_s = (C_s Delta)^2 |S| at the BCL nodes, Delta^2 = tsp%delta_sq_df
    subroutine bcl_compute_nu_smag(G, inp, btp, bcl, tsp)
 
       use mod_grid,      only: grid
@@ -817,7 +767,7 @@ contains
             ! 2 S_ij S_ij (2D terms)
             two_S2 = 2.0*(g11**2 + g22**2) + (g12+g21)**2
             if (has_w) then
-               ! Additional 3D terms for sphere (indices 5-9: du_dz,dv_dz,dw_dx,dw_dy,dw_dz)
+               ! Sphere: z terms
                g13 = (dp*btp%graduvb_ave(5,Iq) + bcl%dpp_graduvw(5,Iq,k)) * dp_inv
                g23 = (dp*btp%graduvb_ave(6,Iq) + bcl%dpp_graduvw(6,Iq,k)) * dp_inv
                g31 = (dp*btp%graduvb_ave(7,Iq) + bcl%dpp_graduvw(7,Iq,k)) * dp_inv
@@ -832,8 +782,7 @@ contains
 
    end subroutine bcl_compute_nu_smag
 
-   ! Barotropic counterpart of bcl_compute_nu_smag, from the BTP velocity
-   ! gradient graduv; same Δ² = tsp%delta_sq_df.
+   ! Barotropic version of bcl_compute_nu_smag
    subroutine btp_compute_nu_smag(G, inp, btp, tsp, graduv)
 
       use mod_grid,      only: grid
@@ -904,7 +853,7 @@ contains
       npts_l    = b%npts
       nelem_l   = G%nelem
       nlayers_l = inp%nlayers
-      has_w     = (inp%nvar_bcl == 4) ! w (vertical momentum) is only carried on sphere_hex
+      has_w     = (inp%nvar_bcl == 4) ! sphere: w carried
 
       !$acc data present(tsp%wjac_df, tsp%dpsidx_df, tsp%dpsidy_df,        &
       !$acc              tsp%dpsidz_df, tsp%dpsidz_df_x, tsp%dpsidz_df_y, tsp%dpsidz_df_z, &
@@ -968,7 +917,7 @@ contains
             end do
          end do
 
-         ! Elements are disjoint — scatter without atomics.
+         ! Store RHS
          Iq0 = tsp%index_df_elt(1, ie)
          !$acc loop seq
          do k = 1, nlayers_l
@@ -1034,22 +983,7 @@ contains
 
    subroutine create_rhs_laplacian_flux(G, inp, b, mf, btp, tsp, rhs, gradq)
       !=========================================================================
-      !  Face flux contribution to the barotropic viscous RHS.
-      !
-      !  GPU parallelism: one gang per face.  The quadrature loop (iquad) and
-      !  the basis-node scatter loops (i) run sequentially within each gang,
-      !  which avoids intra-gang atomics on nodes shared by adjacent iquad pts.
-      !
-      !  Race conditions:
-      !    rhs(m,ip): multiple faces share boundary nodes — !$acc atomic update.
-      !    btp%graduvb_face_ave(ivar,side,iquad,iface): each (iquad,iface) pair
-      !      is touched by exactly one gang×seq-step — no atomics needed.
-      !
-      !  Sphere (has_w): gradq/btp_dpp_graduvw carry 9 components
-      !  (du_dx,du_dy,dv_dx,dv_dy,du_dz,dv_dz,dw_dx,dw_dy,dw_dz); the wall
-      !  reflection (ier==-4) mirrors each velocity's full (dx,dy,dz) gradient
-      !  vector across the 3-component face normal, and w gets its own flux
-      !  row (rhs component 3) built from (dw_dx,dw_dy,dw_dz).
+      !  Barotropic viscous face term, one gang per face (sphere: 9 gradient components)
       !=========================================================================
       use mod_grid,      only: grid
       use mod_input,     only: input
@@ -1089,7 +1023,7 @@ contains
       ngl_f   = b%ngl
       nface_f = G%nface
       nw      = inp%ngraduvw_var
-      has_w   = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
+      has_w   = (inp%nvar_btp == 5) ! sphere: w carried
 
       !$acc data present(G%face, G%face_type, G%intma,                       &
       !$acc               mf%imapl, mf%imapr, mf%normal_vector, mf%jac_face, &
@@ -1115,7 +1049,7 @@ contains
          iel = G%face(7, iface)
          ier = G%face(8, iface)
 
-         ! Precompute left global node indices once per face.
+         ! Left node indices of the face
          !$acc loop seq
          do i = 1, ngl_f
             il = mf%imapl(1,i,1,iface)
@@ -1171,9 +1105,7 @@ contains
 
                if (ier == -4) then
 
-                  ! Mirror each velocity's full gradient vector across the
-                  ! face normal. u: (dx,dy[,dz]) = indices (1,2[,5]);
-                  ! v: (3,4[,6]); w (sphere only): (7,8,9).
+                  ! Wall: mirror each velocity gradient across the normal
                   if (has_w) then
                      un = ql_s(1)*nx + ql_s(2)*ny + ql_s(5)*nz
                      qr_s(1) = ql_s(1) - 2.0*un*nx
@@ -1225,7 +1157,6 @@ contains
                end if
             end if
 
-            ! (iquad,iface) unique per gang×seq-step — no atomics needed.
             !$acc loop seq
             do ivar = 1, nw
                btp%graduvb_face_ave(ivar,1,iquad,iface) = btp%graduvb_face_ave(ivar,1,iquad,iface) + ql_s(ivar)
@@ -1276,7 +1207,7 @@ contains
             flux_qw = (qw_mean(1) - iflux*qwl(1))*nx + (qw_mean(2) - iflux*qwl(2))*ny &
                     + (qw_mean(3) - iflux*qwl(3))*nz
 
-            ! rhs scatter — atomics: multiple faces share boundary nodes.
+            ! Store RHS
             !$acc loop seq
             do i = 1, ngl_f
                hi = b%psi(i,iquad)
@@ -1358,7 +1289,7 @@ contains
       nlayers_f = inp%nlayers
       nface_f   = G%nface
       nw        = inp%ngraduvw_var
-      has_w     = (inp%nvar_bcl == 4) ! w (vertical momentum) is only carried on sphere_hex
+      has_w     = (inp%nvar_bcl == 4) ! sphere: w carried
 
       !$acc data present(G%face, G%face_type, G%intma,                          &
       !$acc              mf%imapl, mf%imapr, mf%normal_vector, mf%jac_face,     &
@@ -1396,7 +1327,7 @@ contains
                kl = mf%imapl(3,iquad,1,iface)
                ip = G%intma(il,jl,kl,iel)
                ip_face_L = ip
-               ip_face_R = ip   ! default = same node (zero jump for boundary faces)
+               ip_face_R = ip   ! boundary: same node
 
                !$acc loop seq
                do ivar = 1, nw

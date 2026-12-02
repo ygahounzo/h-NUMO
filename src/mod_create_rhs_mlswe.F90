@@ -97,11 +97,10 @@ contains
         call Apply_bcl_fluxes(G, inp, b, mf, btp, bcl, init, rhs, qprime_df)
         call bcl_create_postcommunicator(G, inp, b, mf, par, btp, init, ref, mpic, rhs)
         !$acc end data
-        ! rhs stays on device; create_rhs_bcl owns the download after the combining loop.
 
     end subroutine bcl_rhs
 
-    ! sphere_hex entry point for the BCL RHS (mass,u,v,w).
+    ! Baroclinic RHS on the sphere (mass, u, v, w)
     subroutine bcl_rhs_sphere(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, rhs, qprime_df, q_df)
 
         implicit none
@@ -137,17 +136,10 @@ contains
 
     end subroutine bcl_rhs_sphere
 
-    ! Inter-layer vertical viscosity, applied once per full timestep after the
-    ! explicit stages (no-op when ad_mlswe <= 0). At every node the column
-    !     dp_k du_k/dt = c_{k-1/2} (u_{k-1} - u_k) - c_{k+1/2} (u_k - u_{k+1}),
-    !     c_{k+1/2} = g rho Kv / dz_{k+1/2},   Kv = ad_mlswe (m^2/s),
-    ! is solved by backward Euler (Thomas algorithm), per momentum component.
-    ! As in MOM6, dz is the harmonic mean of the two layer thicknesses, so a
-    ! vanishing layer is tied to its neighbour (coupling ~ Kv/h) while thick
-    ! layers barely feel it. The interface terms cancel in the column sum, so
-    ! the barotropic momentum is unchanged. The term is local, so nodal
-    ! collocation is exact with the diagonal (inexact-integration) mass matrix
-    ! and the GLL-quadrature approximation of it with dg_integ_exact.
+    ! Implicit inter-layer viscosity (ad_mlswe > 0), once per step, backward Euler (Thomas):
+    !   dp_k du_k/dt = c_{k-1/2} (u_{k-1} - u_k) - c_{k+1/2} (u_k - u_{k+1}),
+    !   c_{k+1/2} = g rho Kv / dz_{k+1/2}, dz the harmonic mean of the layer thicknesses (MOM6).
+    ! The column sum, i.e. the barotropic momentum, is unchanged.
     subroutine bcl_apply_implicit_vertical_viscosity(G, inp, b, mf, init, tsp, mt, bcl, q_df, qb_df)
 
         use mod_layer_terms,   only: layer_mom_boundary_df, extract_velocity
@@ -171,7 +163,7 @@ contains
         real, dimension(inp%nvar_bcl-1, inp%nlayers) :: r
         real    :: hk, hk1, rho, mult, dt_kv_g
         integer :: I, k, ivar, nc_l, nlayers_l, npoin_l
-        real, parameter :: h_neglect = 1.0e-6 ! m, keeps dz > 0 for empty layers
+        real, parameter :: h_neglect = 1.0e-6 ! [m] keeps dz > 0 for empty layers
 
         if (inp%ad_mlswe <= 0.0) return
 
@@ -194,7 +186,7 @@ contains
                 end do
             end do
 
-            ! dt * c_{k+1/2} at the interface below layer k (Pa)
+            ! dt c_{k+1/2} below layer k
             !$acc loop seq
             do k = 1, nlayers_l-1
                 hk  = init%alpha_mlswe(k)   * dp(k)   / gravity
@@ -214,7 +206,7 @@ contains
                 end if
             end do
 
-            ! Thomas algorithm on (dp_k + dt c) u^{n+1} = dp_k u^n = q_df(2:,I,k)
+            ! Thomas algorithm
             !$acc loop seq
             do k = 2, nlayers_l
                 mult  = lo(k) / di(k-1)
@@ -236,7 +228,7 @@ contains
                 end do
             end do
 
-            ! r now holds u^{n+1}; store momentum dp_k u_k^{n+1}
+            ! Store momentum dp_k u_k
             !$acc loop seq
             do k = 1, nlayers_l
                 !$acc loop seq
@@ -292,12 +284,16 @@ contains
         real, parameter :: eps1 = 1.0e-20
         real :: flux(3,3)
 
-        ! Scalar captures — inp/b/G are not on device; string comparison must stay on host.
-        integer :: npoin_q_l, npts_l, nlayers_l
+        integer :: npoin_q_l, npts_l, nlayers_l   ! scalar copies
+        real    :: cor_fac_l
 
         npoin_q_l      = G%npoin_q
         npts_l         = b%npts
         nlayers_l      = inp%nlayers
+
+        ! Explicit Coriolis for rk3/lsrk3 (2levels: rotation in ti_2levels_bcl)
+        cor_fac_l = 0.0
+        if (inp%explicit_coriolis) cor_fac_l = 1.0
 
         Pstress  = (gravity/init%alpha_mlswe(1))           * 50.0
         Pbstress = (gravity/init%alpha_mlswe(inp%nlayers)) * 10.0
@@ -323,7 +319,7 @@ contains
         !$acc           u, v, weightq, one_over_sumuq, one_over_sumvq,                 &
         !$acc           uu_dp_deficitq, uv_dp_deficitq, vu_dp_deficitq, vv_dp_deficitq, &
         !$acc           k, I, ip)                                 &
-        !$acc   firstprivate(Pstress, Pbstress, npoin_q_l, npts_l, nlayers_l)
+        !$acc   firstprivate(Pstress, Pbstress, npoin_q_l, npts_l, nlayers_l, cor_fac_l)
         do Iq = 1, npoin_q_l
 
             p_tmp(1)       = 0.0
@@ -430,9 +426,9 @@ contains
                 source_y = gravity*(tau_wind_v - tempbot*btp%tau_bot_ave(2,Iq) + &
                             p_tmp(k)*gradz(2,k) - p_tmp(k+1)*gradz(2,k+1))
 
-                ! ad_mlswe inter-layer vertical viscosity is no longer added
-                ! here — applied once per full timestep by
-                ! bcl_apply_implicit_vertical_viscosity instead.
+                ! Coriolis
+                source_x = source_x + cor_fac_l*init%coriolis_quad(Iq)*vdp(k)
+                source_y = source_y - cor_fac_l*init%coriolis_quad(Iq)*udp(k)
 
                 !$acc loop seq
                 do ip = 1, npts_l
@@ -455,12 +451,7 @@ contains
 
     end subroutine create_rhs_dynamics_volume_bcl_qp
 
-    ! sphere_hex counterpart of create_rhs_dynamics_volume_bcl_qp: carries the
-    ! w-momentum row (mass,u,v,w) and the full 3D pressure gradient. Forked
-    ! rather than has_w-gated, per the reference (hnumo-sphere) design (the
-    ! bcl RHS pipeline there is itself split cartesian/sphere). Coriolis is
-    ! never added here — handled by the semi-implicit rotation in each
-    ! ti_*_bcl integrator instead.
+    ! Sphere version of create_rhs_dynamics_volume_bcl_qp (mass, u, v, w; 3D pressure gradient)
     subroutine create_rhs_dynamics_volume_bcl_sphere(G, inp, b, btp, bcl, init, tsp, mt, rhs, qprime_df, q_df)
 
         implicit none
@@ -505,8 +496,6 @@ contains
         real :: wq, hi, dhdx, dhdy, dhdz, tau_wind_u, tau_wind_v, temp1
         real :: Hq, source_x, source_y, source_z
         integer :: k, I, Iq, ip
-        ! Layer arrays of the CPU loop (automatic, any nlayers). The GPU
-        ! kernels below use no per-thread layer arrays at all.
         real :: pprime_temp(inp%nlayers+1), p_tmp(inp%nlayers+1)
         real :: tempbot, weight, pbq
         real :: qp(4), qb(4)
@@ -520,10 +509,8 @@ contains
         logical :: is_dry
 
         integer :: npts_l, nlayers_l
-        ! GPU path: element/quad-point indexing and contravariant metric terms
         integer :: ie, n, m, iqx, iqy, nelem_l, nglx_l, nqx_l, ngly_l, nqy_l
         real    :: h_e, h_n, kx, ky, kz, ex, ey, ez, zx, zy, zz, r1, r2, r3, r4
-        ! GPU kernel A: running layer state (scalars / fixed-size only)
         real    :: s_ope2, alpha_k, dry_k, c_k, p_k, p_k1, pp_k, pp_k1, H_k, sum_H
         real    :: dp_k, udp_k, vdp_k, wdp_k, tuu_k, tvv_k, tww_k
         real    :: sum_udp, sum_vdp, sum_wdp, sum_adp, sum_tuu, sum_tvv, sum_tww
@@ -542,10 +529,10 @@ contains
         nqy_l     = b%nqy
         Pstress_l  = (gravity/init%alpha_mlswe(1))           * 50.0
         Pbstress_l = (gravity/init%alpha_mlswe(inp%nlayers)) * 10.0
-        ! Explicit Coriolis here unless the semi-implicit nodal rotation in the
-        ! ti_*_bcl integrators handles it (implicit_coriolis_sph) -- never both.
-        cor_fac_l  = merge(0.0, 1.0, inp%implicit_coriolis_sph)
-        ! Chen APE force per layer at the quad points (mod_ape, c_APE > 0).
+        ! Explicit Coriolis for rk3/lsrk3 (2levels: rotation in ti_2levels_bcl)
+        cor_fac_l = 0.0
+        if (inp%explicit_coriolis) cor_fac_l = 1.0
+        ! Chen APE force (c_APE > 0)
         ape_l      = ape_on
 
         bcl%sum_layer_mass_flux = 0.0
@@ -564,20 +551,8 @@ contains
         !$acc              mt%etaq_z, mt%zetaq_x, mt%zetaq_y, mt%zetaq_z, bcl%F_bcl,    &
         !$acc              G%intma, G%intma_dg_quad, ape_force)
 
-        ! ---- Kernel A: physics at each quad point (one thread per point) ------
-        ! Same physics as the _cpu routine, but instead of scattering into
-        ! rhs with atomics it stores, per layer and equation row, the weighted
-        ! coefficients of psi, dpsi/dxi and dpsi/deta in bcl%F_bcl. Basis
-        ! values come from the 1D tables and the metric terms from mt (the
-        ! (npts,npoin_q) tsp%psih/dpsid* tables are not read).
-        !
-        ! No per-thread layer arrays, so any nlayers works: pass 1 over the
-        ! layers only accumulates the column sums the consistency corrections
-        ! need; pass 2 recomputes each layer's state (same arithmetic, so the
-        ! same is_dry decisions) and carries p_tmp, pprime_temp and gradz down
-        ! the column.  gradz(k) = grad(zbot_df) + sum_{j>=k} Gc_j, where Gc_j
-        ! is layer j's thickness contribution to the interface gradient, so
-        ! gradz(k+1) = gradz(k) - Gc_k (and gradz(nlayers+1) = grad_zbot_quad).
+        ! Kernel A: physics at each quad point, stored as coefficients of psi, dpsi/dxi,
+        ! dpsi/deta in F_bcl. Pass 1: column sums; pass 2: layer fluxes top to bottom.
         !$acc parallel loop gang vector collapse(3)                                       &
         !$acc   private(Iq, ip, n, m, I, k, hi, h_e, h_n, dhdx, dhdy, dhdz, &
         !$acc           kx, ky, kz, ex, ey, ez, zx, zy, zz, wq, qp, qb, flux, is_dry,    &
@@ -595,8 +570,6 @@ contains
         do iqy = 1, nqy_l
         do iqx = 1, nqx_l
 
-            ! (iqx, iqy): position of this quad point in the element; indexq_e
-            ! runs iqx fastest, matching compute_tensor_product.
             Iq  = G%intma_dg_quad(iqx, iqy, 1, ie)
 
             kx = mt%ksiq_x(iqx, iqy, 1, ie);   ky = mt%ksiq_y(iqx, iqy, 1, ie)
@@ -616,7 +589,7 @@ contains
             cfy    = cor_fac_l*init%coriolis_3d_quad(2,Iq)
             cfz    = cor_fac_l*init%coriolis_3d_quad(3,Iq)
 
-            ! Bottom: gradient of zbot_df and pbprime at the quad point.
+            ! Bottom: grad zbot and pbprime
             Gzb(1) = 0.0;  Gzb(2) = 0.0;  Gzb(3) = 0.0;  pbq = 0.0
             !$acc loop seq
             do ip = 1, npts_l
@@ -635,9 +608,7 @@ contains
                 pbq    = pbq    + hi*init%pbprime_df(I)
             end do
 
-            ! ---------------------------------------------------------------
-            !  Pass 1: column sums over the layers.
-            ! ---------------------------------------------------------------
+            ! Pass 1: column sums
             p_k = 0.0;  sum_H = 0.0
             sum_udp = 0.0;  sum_vdp = 0.0;  sum_wdp = 0.0;  sum_adp = 0.0
             sum_tuu = 0.0;  sum_tvv = 0.0;  sum_tww = 0.0
@@ -670,7 +641,7 @@ contains
                 end do
                 Gsum(1) = Gsum(1) + Gc(1);  Gsum(2) = Gsum(2) + Gc(2);  Gsum(3) = Gsum(3) + Gc(3)
 
-                ! Dry-cell protection: see the _cpu routine for the rationale.
+                ! Dry layer: floor thickness, zero velocity
                 dry_k  = (gravity/alpha_k) * inp%dry_cutoff
                 is_dry = (qp(1) * qb(1) < dry_k)
                 if (is_dry) qp(1) = dry_k
@@ -698,7 +669,7 @@ contains
                 end if
             end do
 
-            ! Consistency deficits for the three momentum-flux tensors.
+            ! Consistency deficits of the momentum fluxes
             uu_dp_deficitq(1) = btp%Qu_ave(1,Iq) - S_uu(1)
             uu_dp_deficitq(2) = btp%Qu_ave(2,Iq) - S_uu(2)
             uu_dp_deficitq(3) = btp%Qu_ave(3,Iq) - S_uu(3)
@@ -716,9 +687,7 @@ contains
             weight = 1.0
             if (sum_H > 0.0) weight = btp%H_ave(Iq) / sum_H
 
-            ! ---------------------------------------------------------------
-            !  Pass 2: per-layer fluxes, top to bottom.
-            ! ---------------------------------------------------------------
+            ! Pass 2: layer fluxes, top to bottom
             p_k = 0.0;  pp_k = 0.0
             gz_k(1) = Gzb(1) + Gsum(1)
             gz_k(2) = Gzb(2) + Gsum(2)
@@ -773,7 +742,7 @@ contains
                     tww_k = abs(wdp_k) + eps1
                 end if
 
-                ! Interface gradient below this layer.
+                ! Interface gradient below this layer
                 if (k == nlayers_l) then
                     gz_k1(1) = init%grad_zbot_quad(1,Iq)
                     gz_k1(2) = init%grad_zbot_quad(2,Iq)
@@ -784,7 +753,7 @@ contains
                     gz_k1(3) = gz_k(3) - Gc(3)
                 end if
 
-                ! Distribute the deficits among wet layers only.
+                ! Deficits to wet layers only
                 if (dp_k > dry_k) then
                     weightq = tuu_k*one_over_sumuq
                     uu_k(1) = uu_k(1) + weightq*uu_dp_deficitq(1)
@@ -809,7 +778,7 @@ contains
                     flux(3,1) = wdp_k
                 end if
 
-                ! Scale Hq so that the column sum matches the BTP-averaged H.
+                ! Scale Hq to the barotropic H
                 Hq = H_k
                 if (Hq > 0.0) Hq = Hq * weight
 
@@ -823,7 +792,7 @@ contains
 
                 tempbot = (min(Pbstress_l, pbq-pp_k1) - min(Pbstress_l, pbq-pp_k)) / Pbstress_l
 
-                ! -(f x u*dp), f = f*r_hat; zero when implicit_coriolis_sph.
+                ! Coriolis -(f x u dp) (zero for 2levels)
                 source_x = -(cfy*wdp_k - cfz*vdp_k) &
                            + gravity*(p_k*gz_k(1) - p_k1*gz_k1(1)) &
                            + gravity*(tau_wind_u - tempbot*btp%tau_bot_ave(1,Iq))
@@ -839,8 +808,7 @@ contains
                     source_z = source_z + ape_force(3,Iq,k)
                 end if
 
-                ! Weighted coefficients of psi (j=1), dpsi/dxi (j=2), dpsi/deta (j=3):
-                ! with source S and flux F, j=1 is S + zeta.F, j=2 ksi.F, j=3 eta.F.
+                ! Coefficients of psi (S + zeta.F), dpsi/dxi (ksi.F), dpsi/deta (eta.F)
                 bcl%F_bcl(Iq,1,1,k) = wq*(zx*flux(1,1) + zy*flux(2,1) + zz*flux(3,1))
                 bcl%F_bcl(Iq,1,2,k) = wq*(kx*flux(1,1) + ky*flux(2,1) + kz*flux(3,1))
                 bcl%F_bcl(Iq,1,3,k) = wq*(ex*flux(1,1) + ey*flux(2,1) + ez*flux(3,1))
@@ -864,10 +832,7 @@ contains
         end do
         !$acc end parallel loop
 
-        ! ---- Kernel B: one thread per (layer, DOF node) --------------------------
-        ! Sum over the node's element quad points in a fixed order; no atomics
-        ! needed because each DG node belongs to exactly one element. Every
-        ! rhs(1:4,I,k) is written, so rhs needs no zeroing first.
+        ! Kernel B: projection, one thread per (layer, node)
         !$acc parallel loop gang vector collapse(4)                                       &
         !$acc   firstprivate(nelem_l, nlayers_l, nglx_l, nqx_l, nqy_l, ngly_l)            &
         !$acc   private(I, Iq, iqx, iqy, hi, h_e, h_n, r1, r2, r3, r4)
@@ -925,8 +890,6 @@ contains
         real :: wq, hi, dhdx, dhdy, dhdz, tau_wind_u, tau_wind_v, temp1
         real :: Hq, source_x, source_y, source_z
         integer :: k, I, Iq, ip
-        ! Layer arrays of the CPU loop (automatic, any nlayers). The GPU
-        ! kernels below use no per-thread layer arrays at all.
         real :: pprime_temp(inp%nlayers+1), z(inp%nlayers+1), p_tmp(inp%nlayers+1)
         real :: tempbot, weight, acceleration, pbq
         real :: qp(4), qb(4)
@@ -943,8 +906,6 @@ contains
         logical :: is_dry
 
         integer :: npoin_q_l, npts_l, nlayers_l
-        ! GPU path: element/quad-point indexing and contravariant metric terms
-        ! GPU kernel A: running layer state (scalars / fixed-size only)
         real    :: Pstress_l, Pbstress_l
         real    :: cfx, cfy, cfz, cor_fac_l
         logical :: ape_l
@@ -954,18 +915,16 @@ contains
         nlayers_l = inp%nlayers
         Pstress_l  = (gravity/init%alpha_mlswe(1))           * 50.0
         Pbstress_l = (gravity/init%alpha_mlswe(inp%nlayers)) * 10.0
-        ! Explicit Coriolis here unless the semi-implicit nodal rotation in the
-        ! ti_*_bcl integrators handles it (implicit_coriolis_sph) -- never both.
-        cor_fac_l  = merge(0.0, 1.0, inp%implicit_coriolis_sph)
-        ! Chen APE force per layer at the quad points (mod_ape, c_APE > 0).
+        ! Explicit Coriolis for rk3/lsrk3 (2levels: rotation in ti_2levels_bcl)
+        cor_fac_l = 0.0
+        if (inp%explicit_coriolis) cor_fac_l = 1.0
+        ! Chen APE force (c_APE > 0)
         ape_l      = ape_on
 
         bcl%sum_layer_mass_flux = 0.0
 
         rhs = 0.0
 
-        ! One thread per quadrature point; every inner (layer, basis) loop is
-        ! sequential within the thread.
         do Iq = 1, npoin_q_l
 
             cfx = cor_fac_l*init%coriolis_3d_quad(1,Iq)
@@ -976,10 +935,7 @@ contains
             pprime_temp(1:nlayers_l+1) = 0.0
             temp_uu(1:nlayers_l) = 0.0;  temp_vv(1:nlayers_l) = 0.0;  temp_ww(1:nlayers_l) = 0.0
 
-            ! ---------------------------------------------------------------
-            !  Layer loop 1: interpolate primed state, compute velocities
-            !  and momentum-flux tensor entries.
-            ! ---------------------------------------------------------------
+            ! Layer loop 1: primed state, velocities, momentum fluxes
             do k = 1, nlayers_l
                 qp = 0.0
                 do ip = 1, npts_l
@@ -996,21 +952,8 @@ contains
                 qb(3) = btp%uvb_ave(2,Iq)
                 qb(4) = btp%uvb_ave(3,Iq)
 
-                ! Dry-cell protection. Thickness (qp(1)) is CLAMPED, not
-                ! zeroed, to a floor so the H_tmp/p_tmp cumulative pressure
-                ! bookkeeping stays continuous across the threshold (a hard
-                ! zero would make H_tmp jump discontinuously as this layer
-                ! crosses dry_cutoff). Velocity/momentum are ZEROED outright
-                ! -- flux terms are velocity products, so this alone fully
-                ! suppresses a thin-and-fast layer's flux contribution
-                ! regardless of the (now-floored) thickness.
-                !
-                ! is_dry is decided ONCE here and reused below (rather than
-                ! re-derived from dp(k) after clamping) to avoid dividing by
-                ! qb(1) to land dp(k) exactly on the threshold -- qb(1) can
-                ! be arbitrarily small, and a fresh dp(k)-based check after a
-                ! non-divided clamp could disagree with this one whenever
-                ! qb(1) isn't exactly 1.
+                ! Dry layer: floor thickness (keeps H_tmp continuous), zero velocity;
+                ! is_dry decided once here
                 is_dry = (qp(1) * qb(1) < (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff)
                 if (is_dry) qp(1) = (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff
 
@@ -1045,10 +988,7 @@ contains
                 pprime_temp(k+1) = pprime_temp(k) + qp(1)
             end do
 
-            ! ---------------------------------------------------------------
-            !  3D gradient of layer interface elevations z_k.
-            !  Sphere curvature corrections: dh/dx_i += dpsidz * dz/dx_i.
-            ! ---------------------------------------------------------------
+            ! Gradient of the interface elevations (with curvature terms)
             gradz(:,1:nlayers_l+1) = 0.0;  pbq = 0.0
             do ip = 1, npts_l
                 I = tsp%indexq(ip,Iq)
@@ -1066,9 +1006,7 @@ contains
                 pbq = pbq + tsp%psih(ip,Iq)*init%pbprime_df(I)
             end do
 
-            ! ---------------------------------------------------------------
-            !  Consistency deficit corrections for all three flux tensors.
-            ! ---------------------------------------------------------------
+            ! Consistency deficits of the momentum fluxes
             uu_dp_deficitq(1) = btp%Qu_ave(1,Iq) - sum(u_udp(1,1:nlayers_l))
             uu_dp_deficitq(2) = btp%Qu_ave(2,Iq) - sum(u_udp(2,1:nlayers_l))
             uu_dp_deficitq(3) = btp%Qu_ave(3,Iq) - sum(u_udp(3,1:nlayers_l))
@@ -1087,14 +1025,10 @@ contains
 
             wq = tsp%wjac(Iq)
 
-            ! ---------------------------------------------------------------
-            !  Layer loop 2: assemble fluxes and accumulate into global rhs.
-            ! ---------------------------------------------------------------
+            ! Layer loop 2: fluxes and RHS
             do k = 1, nlayers_l
 
-                ! Distribute deficit to each layer proportionally -- but only
-                ! among wet layers; a (near-)dry layer shouldn't absorb any of
-                ! the barotropic-consistency deficit correction.
+                ! Deficits to wet layers only
                 if (dp(k) > (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff) then
                     weightq = temp_uu(k)*one_over_sumuq
                     u_udp(1,k) = u_udp(1,k) + weightq*uu_dp_deficitq(1)
@@ -1112,8 +1046,7 @@ contains
                     w_wdp(3,k) = w_wdp(3,k) + weightq*ww_dp_deficitq(3)
                 end if
 
-                ! Scale Hq so that sum over layers matches BTP-averaged H
-                ! (skipped when this layer's own H_tmp is zero, i.e. dry).
+                ! Scale Hq to the barotropic H (not for dry layers)
                 Hq = H_tmp(k)
                 if (Hq > 0.0) then
                     weight = 1.0
@@ -1122,10 +1055,7 @@ contains
                     Hq = Hq * weight
                 end if
 
-                ! Mass flux: consistency correction distributes BTP mass
-                ! surplus among wet layers only; a dry layer's flux stays at
-                ! its own (zero) value rather than absorbing a share of the
-                ! surplus/deficit meant for layers that actually carry water.
+                ! Mass flux: consistency correction to wet layers only
                 if (dp(k) > (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff) then
                     weight_dp  = abs(dp(k)) / (sum(abs(dp(1:nlayers_l))) + eps1)
                     flux(1,1) = udp(k) + weight_dp*(btp%btp_mass_flux_ave(1,Iq) - sum(udp(1:nlayers_l)))
@@ -1137,12 +1067,12 @@ contains
                     flux(3,1) = wdp(k)
                 end if
 
-                ! 3×4 momentum flux tensor: [space dir, momentum component].
+                ! Momentum fluxes (direction, component)
                 flux(1,2) = u_udp(1,k) + Hq;  flux(2,2) = u_udp(2,k);       flux(3,2) = u_udp(3,k)
                 flux(1,3) = v_vdp(1,k);        flux(2,3) = v_vdp(2,k) + Hq;  flux(3,3) = v_vdp(3,k)
                 flux(1,4) = w_wdp(1,k);        flux(2,4) = w_wdp(2,k);        flux(3,4) = w_wdp(3,k) + Hq
 
-                ! Wind penetration fraction and bottom drag fraction for this layer.
+                ! Wind and bottom-drag fractions of this layer
                 temp1 = (min(pprime_temp(k+1), Pstress_l) - min(pprime_temp(k), Pstress_l)) / Pstress_l
                 tau_wind_u = temp1 * init%tau_wind(1,Iq)
                 tau_wind_v = temp1 * init%tau_wind(2,Iq)
@@ -1150,8 +1080,7 @@ contains
                 tempbot = (min(Pbstress_l, pbq-pprime_temp(k+1)) - &
                            min(Pbstress_l, pbq-pprime_temp(k))) / Pbstress_l
 
-                ! 3D source: Coriolis -(f x u*dp) (zero when implicit_coriolis_sph,
-                ! where the ti_*_bcl rotation handles it) + pressure gradient + wind/drag.
+                ! Sources: Coriolis (zero for 2levels), pressure gradient, wind, drag
                 source_x = -(cfy*wdp(k) - cfz*vdp(k)) &
                            + gravity*(p_tmp(k)*gradz(1,k) - p_tmp(k+1)*gradz(1,k+1)) &
                            + gravity*(tau_wind_u - tempbot*btp%tau_bot_ave(1,Iq))
@@ -1166,10 +1095,6 @@ contains
                     source_y = source_y + ape_force(2,Iq,k)
                     source_z = source_z + ape_force(3,Iq,k)
                 end if
-
-                ! ad_mlswe inter-layer vertical viscosity is no longer added
-                ! here — applied once per full timestep by
-                ! bcl_apply_implicit_vertical_viscosity instead.
 
                 do ip = 1, npts_l
                     I    = tsp%indexq(ip,Iq)
@@ -1555,10 +1480,7 @@ contains
 
     end subroutine Apply_bcl_fluxes
 
-    ! sphere_hex counterpart of Apply_bcl_fluxes: 4-wide (mass,u,v,w) local
-    ! face Riemann fluxes with nzl normal and two-sided H_face(1,:,:)/H_face(2,:,:)
-    ! interface-elevation correction, mirroring create_btp_fluxes_qdf's structure.
-    ! Baroclinic face fluxes on the sphere: GPU and CPU versions, chosen by inp%lgpu_kernels.
+    ! Baroclinic face fluxes on the sphere (mass, u, v, w)
     subroutine Apply_bcl_fluxes_sphere(G, inp, b, mf, btp, bcl, init, rhs, qprime_df)
 
         implicit none
@@ -1596,10 +1518,7 @@ contains
         real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(inout) :: rhs
         real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(in)    :: qprime_df
 
-        ! Per-layer work arrays live in bcl%sf_* (see mod_variables), indexed
-        ! by the thread index ifq first; here only the current layer's state
-        ! (ql, qr) and running sums are thread-private.
-        real :: ql(4), qr(4), pfl, pfr, pfl1, pfr1
+        real :: ql(4), qr(4), pfl, pfr, pfl1, pfr1   ! layer work arrays: bcl%sf_*
         real :: s_fdp(3), s_fu(3), s_fv(3), s_fw(3)
         real :: s_adl, s_adr, s_aul, s_aur, s_avl, s_avr, s_awl, s_awr
         integer :: iv, nfq
@@ -1636,8 +1555,7 @@ contains
         !$acc              bcl%sf_hl, bcl%sf_hr, bcl%sf_mdl, bcl%sf_mdr, bcl%sf_H,            &
         !$acc              bcl%sf_fdp, bcl%sf_fu, bcl%sf_fv, bcl%sf_fw)
 
-        ! One thread per (face, quadrature point). Each point is independent:
-        ! its contributions are scattered with atomics at the end of the body.
+        ! One thread per (face, quadrature point)
         !$acc parallel loop gang vector                                 &
         !$acc   private(qbl, qbr, ql, qr, pfl, pfr, pfl1, pfr1, iv, s_fdp, s_fu, s_fv, s_fw,                                       &
         !$acc           s_adl, s_adr, s_aul, s_aur, s_avl, s_avr, s_awl, s_awr,                      &
@@ -1717,24 +1635,8 @@ contains
                     end if
                 end if
 
-                ! Dry-cell protection. Thickness is CLAMPED, not zeroed, to a
-                ! floor so the H_face pressure bookkeeping (built below from
-                ! z_face/p_face, which derive from ql(1)/qr(1)) stays
-                ! continuous across dry_cutoff -- a hard zero would make it
-                ! jump discontinuously as a layer crosses the threshold. The
-                ! velocity perturbation IS zeroed: it keeps a dry layer's
-                ! potentially noisy velocity estimate out of the uu/vv/ww
-                ! averages shared with the other side, while the actual flux
-                ! suppression for this layer comes from is_dry_l/is_dry_r
-                ! below.
-                !
-                ! is_dry_l/is_dry_r are decided ONCE here and reused below
-                ! (rather than re-derived from dpl/dpr after clamping) to
-                ! avoid dividing by qbl(1)/qbr(1) to land dpl/dpr exactly on
-                ! the threshold -- those can be arbitrarily small, and a
-                ! fresh dpl/dpr-based check after a non-divided clamp could
-                ! disagree with this one whenever qbl(1)/qbr(1) isn't
-                ! exactly 1.
+                ! Dry layer: floor thickness (keeps H_face continuous), zero velocity;
+                ! is_dry_l/r decided once here
                 is_dry_l = (ql(1) * qbl(1) < (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff)
                 if (is_dry_l) then
                     ql(1) = (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff
@@ -1746,7 +1648,6 @@ contains
                     qr(2) = 0.0;  qr(3) = 0.0;  qr(4) = 0.0
                 end if
 
-                ! Only the (clamped) thickness is needed after this loop.
                 bcl%sf_hl(ifq,k) = ql(1)
                 bcl%sf_hr(ifq,k) = qr(1)
 
@@ -1814,7 +1715,7 @@ contains
 
             end do
 
-            ! Column sums over the layers (ascending k, as the former sum()s).
+            ! Column sums
             s_fdp(1:3) = 0.0;  s_fu(1:3) = 0.0;  s_fv(1:3) = 0.0;  s_fw(1:3) = 0.0
             s_adl = 0.0;  s_adr = 0.0;  s_aul = 0.0;  s_aur = 0.0
             s_avl = 0.0;  s_avr = 0.0;  s_awl = 0.0;  s_awr = 0.0
@@ -1883,8 +1784,7 @@ contains
                 bcl%sf_fw(ifq,3,k) = bcl%sf_fw(ifq,3,k) + weight * ww_dp_flux_deficit(3)
             end do
 
-            ! Every z/p entry is assigned below except the edge pressures at
-            ! the surface (k = 1), which are zero.
+            ! Surface edge pressures are zero
             bcl%sf_pep(ifq,1) = 0.0;  bcl%sf_pem(ifq,1) = 0.0
 
             ope_l = sqrt(btp%ope2_face_ave(1,iquad,iface))
@@ -1953,10 +1853,9 @@ contains
                 bcl%sf_H(ifq,2,k) = 0.5*(H_r_plus + H_r_minus)
             end do
 
-            ! Face pressure p_face(side,k) = sum_{j<k} ope_side * h_side(j) is
-            ! carried as a running sum (pfl, pfr) in the two loops below.
+            ! Face pressures as running sums pfl, pfr
             if(er == -4) then
-                ! Wall: each side's own layer pressure.
+                ! Wall: own pressure on each side
                 pfl = 0.0;  pfr = 0.0
                 !$acc loop seq
                 do k = 1, nlayers_f
@@ -1986,9 +1885,7 @@ contains
                 end do
             end if
 
-            ! Rescale so the layer sum matches the BTP-averaged H, skipping
-            ! layers whose H_face is already zero (dry) so a poorly
-            ! conditioned weight can't corrupt an already-correct zero.
+            ! Scale to the barotropic H (not for dry layers)
             acceleration = 0.0
             !$acc loop seq
             do k = 1, nlayers_f
@@ -2080,8 +1977,6 @@ contains
         real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(inout) :: rhs
         real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(in)    :: qprime_df
 
-        ! Layer arrays sized by nlayers; the variable dimension 4 is nvar_bcl
-        ! on the sphere (h, u, v, w).
         real, dimension(inp%nlayers)     :: alpha_over_g, g_over_alpha
         real, dimension(2,inp%nlayers+1) :: p_face, z_face
         real, dimension(inp%nlayers+1)   :: p_edge_plus, p_edge_minus, p2l, p2r
@@ -2100,9 +1995,7 @@ contains
         logical :: is_dry_l, is_dry_r
         integer :: il, jl, ir, jr, kl, kr, n
         real :: wq, hi, flux_xl, flux_xr, flux_yl, flux_yr, flux_zl, flux_zr, hl, hr
-        ! Face values at the current quadrature point only (one thread per
-        ! (face, quadrature point)), so no quadrature-point dimension.
-        real, dimension(2,inp%nlayers) :: H_face
+        real, dimension(2,inp%nlayers) :: H_face   ! at the current quadrature point
         real, dimension(3,inp%nlayers) :: udp_flux, vdp_flux, dp_flux, wdp_flux
         real :: dp_lr(2,inp%nlayers)
         integer :: ngl_f, nq_f, nlayers_f, nface_f
@@ -2112,8 +2005,7 @@ contains
         nlayers_f = inp%nlayers
         nface_f   = G%nface
 
-        ! One thread per (face, quadrature point). Each point is independent:
-        ! its contributions are scattered with atomics at the end of the body.
+        ! One thread per (face, quadrature point)
         do ifq = 1, nface_f*nq_f
 
             iface = (ifq - 1)/nq_f + 1
@@ -2183,24 +2075,8 @@ contains
                     end if
                 end if
 
-                ! Dry-cell protection. Thickness is CLAMPED, not zeroed, to a
-                ! floor so the H_face pressure bookkeeping (built below from
-                ! z_face/p_face, which derive from ql(1,k)/qr(1,k)) stays
-                ! continuous across dry_cutoff -- a hard zero would make it
-                ! jump discontinuously as a layer crosses the threshold. The
-                ! velocity perturbation IS zeroed: it keeps a dry layer's
-                ! potentially noisy velocity estimate out of the uu/vv/ww
-                ! averages shared with the other side, while the actual flux
-                ! suppression for this layer comes from is_dry_l/is_dry_r
-                ! below.
-                !
-                ! is_dry_l/is_dry_r are decided ONCE here and reused below
-                ! (rather than re-derived from dpl/dpr after clamping) to
-                ! avoid dividing by qbl(1)/qbr(1) to land dpl/dpr exactly on
-                ! the threshold -- those can be arbitrarily small, and a
-                ! fresh dpl/dpr-based check after a non-divided clamp could
-                ! disagree with this one whenever qbl(1)/qbr(1) isn't
-                ! exactly 1.
+                ! Dry layer: floor thickness (keeps H_face continuous), zero velocity;
+                ! is_dry_l/r decided once here
                 is_dry_l = (ql(1,k) * qbl(1) < g_over_alpha(k) * inp%dry_cutoff)
                 if (is_dry_l) then
                     ql(1,k) = g_over_alpha(k) * inp%dry_cutoff
@@ -2419,9 +2295,7 @@ contains
                 end do
             end if
 
-            ! Rescale so the layer sum matches the BTP-averaged H, skipping
-            ! layers whose H_face is already zero (dry) so a poorly
-            ! conditioned weight can't corrupt an already-correct zero.
+            ! Scale to the barotropic H (not for dry layers)
             acceleration = sum(H_face(1,1:nlayers_f))
             if (abs(acceleration) > eps1) then
                 weight = btp%H_face_ave(iquad,iface) / acceleration
@@ -2509,7 +2383,6 @@ contains
         npts_l    = b%npts
         nlayers_l = inp%nlayers
 
-        ! Host-only, unused device-side (mirrors create_rhs_dynamics_volume_bcl_qp).
         bcl%sum_layer_mass_flux = 0.0
 
         !$acc data present(tsp%indexq, tsp%psih, tsp%dpsidx, tsp%dpsidy, tsp%wjac, &
@@ -2750,13 +2623,7 @@ contains
 
     end subroutine create_layer_mass_flux
 
-    ! Sphere counterpart of create_layers_volume_mass: 4-wide (mass,u,v,w)
-    ! interpolation and a sphere-corrected 3-component test-function gradient
-    ! (dpsidx/y/z + curvature terms dpsidz_x/y/z), mirroring the mass-specific
-    ! subset of create_rhs_dynamics_volume_bcl_sphere's layer loop 1 and its
-    ! mass-flux consistency correction (mod_create_rhs_mlswe.F90, layer loop 1
-    ! and the flux(*,1) block) -- no Coriolis/pressure-gradient/viscosity,
-    ! those are momentum-only.
+    ! Sphere version of create_layers_volume_mass (mass only)
     subroutine create_layers_volume_mass_sphere(G, inp, b, btp, bcl, init, tsp, dp_advec, qprime_df)
 
         implicit none
@@ -2821,7 +2688,7 @@ contains
                     qp(4) = qp(4) + hi*qprime_df(4,I,k)
                 end do
 
-                ! Dry-cell protection, same convention as create_rhs_dynamics_volume_bcl_sphere.
+                ! Dry layer: floor thickness, zero velocity
                 is_dry = (qp(1) * qb(1) < (gravity/init%alpha_mlswe(k)) * dry_cutoff_l)
                 if (is_dry) qp(1) = (gravity/init%alpha_mlswe(k)) * dry_cutoff_l
 
@@ -2838,9 +2705,7 @@ contains
 
             !$acc loop seq
             do k = 1, nlayers_l
-                ! Mass flux: consistency correction distributes BTP mass
-                ! surplus among wet layers only (same weighting as the
-                ! combined sphere routine's flux(*,1) block).
+                ! Mass flux: consistency correction to wet layers only
                 if (dp(k) > (gravity/init%alpha_mlswe(k)) * dry_cutoff_l) then
                     weight_dp = abs(dp(k)) / (sum(abs(dp(:))) + eps1)
                     flux(1) = udp(k) + weight_dp*(btp%btp_mass_flux_ave(1,Iq) - sum(udp(:)))
@@ -2869,12 +2734,7 @@ contains
 
     end subroutine create_layers_volume_mass_sphere
 
-    ! Sphere counterpart of create_layer_mass_flux: 4-wide interpolation,
-    ! 3-component face normal, 3D wall reflection, mirroring the mass-specific
-    ! subset of Apply_bcl_fluxes_sphere (ql/qr interpolation, dry-cell
-    ! clamping, upwind dp_flux selection, dp_deficit consistency correction,
-    ! final scatter) -- no momentum flux tensor (udp_flux/vdp_flux/wdp_flux)
-    ! or its consistency correction, those are momentum-only.
+    ! Sphere version of create_layer_mass_flux (mass only)
     subroutine create_layer_mass_flux_sphere(G, inp, b, mf, btp, bcl, init, dp_advec, qprime_df)
 
         implicit none
