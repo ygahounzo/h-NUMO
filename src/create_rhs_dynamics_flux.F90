@@ -817,20 +817,20 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
             if (dp_deficit(2)*nyl < 0.0) weight = dp_lr_r(k) / (sum(abs(dp_lr_r(:))+eps1))
             dp_flux(2,k) = dp_flux(2,k) + weight * dp_deficit(2)
 
-            weight = abs(udpl(k)) / (sum(abs(udpl(:))+eps1))
-            if (uu_dp_flux_deficit(1)*nxl < 0.0) weight = abs(udpr(k)) / (sum(abs(udpr(:))+eps1))
+            weight = dp_lr_l(k) / (sum(abs(dp_lr_l(:))+eps1))
+            if (uu_dp_flux_deficit(1)*nxl < 0.0) weight = dp_lr_r(k) / (sum(abs(dp_lr_r(:))+eps1))
             udp_flux(1,k) = udp_flux(1,k) + weight * uu_dp_flux_deficit(1)
 
-            weight = abs(udpl(k)) / (sum(abs(udpl(:))+eps1))
-            if (uu_dp_flux_deficit(2)*nyl < 0.0) weight = abs(udpr(k)) / (sum(abs(udpr(:))+eps1))
+            weight = dp_lr_l(k) / (sum(abs(dp_lr_l(:))+eps1))
+            if (uu_dp_flux_deficit(2)*nyl < 0.0) weight = dp_lr_r(k) / (sum(abs(dp_lr_r(:))+eps1))
             udp_flux(2,k) = udp_flux(2,k) + weight * uu_dp_flux_deficit(2)
 
-            weight = abs(vdpl(k)) / (sum(abs(vdpl(:))+eps1))
-            if (vv_dp_flux_deficit(1)*nxl < 0.0) weight = abs(vdpr(k)) / (sum(abs(vdpr(:))+eps1))
+            weight = dp_lr_l(k) / (sum(abs(dp_lr_l(:))+eps1))
+            if (vv_dp_flux_deficit(1)*nxl < 0.0) weight = dp_lr_r(k) / (sum(abs(dp_lr_r(:))+eps1))
             vdp_flux(1,k) = vdp_flux(1,k) + weight * vv_dp_flux_deficit(1)
 
-            weight = abs(vdpl(k)) / (sum(abs(vdpl(:))+eps1))
-            if (vv_dp_flux_deficit(2)*nyl < 0.0) weight = abs(vdpr(k)) / (sum(abs(vdpr(:))+eps1))
+            weight = dp_lr_l(k) / (sum(abs(dp_lr_l(:))+eps1))
+            if (vv_dp_flux_deficit(2)*nyl < 0.0) weight = dp_lr_r(k) / (sum(abs(dp_lr_r(:))+eps1))
             vdp_flux(2,k) = vdp_flux(2,k) + weight * vv_dp_flux_deficit(2)
          end do
 
@@ -1114,23 +1114,23 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
             dp_flux(2,k) = dp_flux(2,k) + weight * dp_deficit(2)
             dp_flux(3,k) = dp_flux(3,k) + weight * dp_deficit(3)
 
-            weight = abs(udpl(k)) / (sum(abs(udpl(:))+eps1))
+            weight = dp_lr_l(k) / (sum(abs(dp_lr_l(:))+eps1))
             if ((uu_dp_flux_deficit(1)*nxl + uu_dp_flux_deficit(2)*nyl + uu_dp_flux_deficit(3)*nzl) < 0.0) &
-               weight = abs(udpr(k)) / (sum(abs(udpr(:))+eps1))
+               weight = dp_lr_r(k) / (sum(abs(dp_lr_r(:))+eps1))
             udp_flux(1,k) = udp_flux(1,k) + weight * uu_dp_flux_deficit(1)
             udp_flux(2,k) = udp_flux(2,k) + weight * uu_dp_flux_deficit(2)
             udp_flux(3,k) = udp_flux(3,k) + weight * uu_dp_flux_deficit(3)
 
-            weight = abs(vdpl(k)) / (sum(abs(vdpl(:))+eps1))
+            weight = dp_lr_l(k) / (sum(abs(dp_lr_l(:))+eps1))
             if ((vv_dp_flux_deficit(1)*nxl + vv_dp_flux_deficit(2)*nyl + vv_dp_flux_deficit(3)*nzl) < 0.0) &
-               weight = abs(vdpr(k)) / (sum(abs(vdpr(:))+eps1))
+               weight = dp_lr_r(k) / (sum(abs(dp_lr_r(:))+eps1))
             vdp_flux(1,k) = vdp_flux(1,k) + weight * vv_dp_flux_deficit(1)
             vdp_flux(2,k) = vdp_flux(2,k) + weight * vv_dp_flux_deficit(2)
             vdp_flux(3,k) = vdp_flux(3,k) + weight * vv_dp_flux_deficit(3)
 
-            weight = abs(wdpl(k)) / (sum(abs(wdpl(:))+eps1))
+            weight = dp_lr_l(k) / (sum(abs(dp_lr_l(:))+eps1))
             if ((ww_dp_flux_deficit(1)*nxl + ww_dp_flux_deficit(2)*nyl + ww_dp_flux_deficit(3)*nzl) < 0.0) &
-               weight = abs(wdpr(k)) / (sum(abs(wdpr(:))+eps1))
+               weight = dp_lr_r(k) / (sum(abs(dp_lr_r(:))+eps1))
             wdp_flux(1,k) = wdp_flux(1,k) + weight * ww_dp_flux_deficit(1)
             wdp_flux(2,k) = wdp_flux(2,k) + weight * ww_dp_flux_deficit(2)
             wdp_flux(3,k) = wdp_flux(3,k) + weight * ww_dp_flux_deficit(3)
@@ -1609,326 +1609,6 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    !$acc end data
 
 end subroutine create_nbhs_face_bcl_continuity_sphere
-
-subroutine create_nbhs_face_bcl_momentum(G, inp, b, mf, par, ref, btp, init, rhs, q_send, q_recv, multirate)
-
-   use mod_grid,      only: grid
-   use mod_input,     only: input
-   use mod_basis,     only: basis
-   use mod_face,      only: face_CS
-   use mod_parallel,  only: parallel_CS
-   use mod_variables, only: btp_CS
-   use mod_initial,   only: initial
-   use mod_ref,       only: mref
-   use mod_constants, only: gravity
-
-   implicit none
-
-   type(grid),        intent(in)    :: G
-   type(input),       intent(in)    :: inp
-   type(basis),       intent(in)    :: b
-   type(face_CS),     intent(in)    :: mf
-   type(parallel_CS), intent(in)    :: par
-   type(mref),        intent(in)    :: ref
-   type(btp_CS),      intent(inout) :: btp
-   type(initial),     intent(in)    :: init
-   integer,           intent(in)    :: multirate
-
-   real, intent(inout) :: rhs(2, G%npoin, inp%nlayers)
-   real, intent(in)    :: q_send(inp%nvar_bcl*inp%nlayers, b%ngl, par%num_send_recv_total)
-   real, intent(in)    :: q_recv(inp%nvar_bcl*inp%nlayers, b%ngl, par%num_send_recv_total)
-
-
-   integer :: kk, ivar
-
-   real, dimension(inp%nlayers) :: alpha_over_g, g_over_alpha
-   real, dimension(2,inp%nlayers+1) :: p_face, z_face
-   real, dimension(inp%nlayers+1) :: p_edge_plus, p_edge_minus, z_edge_plus, z_edge_minus
-   real, dimension(inp%nvar_bcl,inp%nlayers) :: ql, qr
-   real, dimension(3,b%nq) :: qbl, qbr
-   integer :: iface, k, iquad, ktemp, I
-   real :: z_intersect_top,z_intersect_bot, dz_intersect, H_r_plus, H_r_minus, acceleration
-   real :: p_intersect_bot, p_intersect_top, one_plus_eta_edge
-   real :: H_corr1,p_inc1, weight, ope_l, ope_r
-   integer :: el
-   real ::  ul, ur, vl, vr, dpl, dpr, nxl, nyl, uu, vv
-   real, dimension(inp%nlayers) :: udpl, udpr, vdpl, vdpr
-   real :: uu_dp_flux_deficit(2), vv_dp_flux_deficit(2)
-   real, parameter :: eps1 = 1.0e-20
-   integer :: il, jl, kl, n, index
-   real :: wq, hi, flux_x, flux_y
-   real, dimension(2,b%nq,inp%nlayers) :: udp_flux, vdp_flux
-   real, dimension(b%nq,inp%nlayers) :: H_face, flux_ul, flux_vl
-   integer :: ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f
-
-   ngl_f         = b%ngl
-   nq_f          = b%nq
-   nlayers_f     = inp%nlayers
-   nvarb_f       = inp%nvar_bcl
-   nboun_valid_f = ref%nboun_valid
-
-   ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
-   !$acc data present(ref%face_pack_list, G%face, G%intma,                      &
-   !$acc               mf%imapl, mf%normal_vector_q, mf%jac_faceq, b%psiq,      &
-   !$acc               init%alpha_mlswe, init%zbot_face,                         &
-   !$acc               btp%ope_face_ave, btp%uvb_face_ave, btp%ope2_face_ave,   &
-   !$acc               btp%one_plus_eta_edge_2_ave, btp%H_face_ave,             &
-   !$acc               btp%Qu_face_ave, btp%Qv_face_ave, q_send, q_recv, rhs)
-
-   !$acc parallel loop gang                                                     &
-   !$acc   private(alpha_over_g, g_over_alpha, p_face, z_face,                  &
-   !$acc           p_edge_plus, p_edge_minus, z_edge_plus, z_edge_minus,        &
-   !$acc           ql, qr, qbl, qbr, iface, k, iquad, ktemp, I,                 &
-   !$acc           z_intersect_top, z_intersect_bot, dz_intersect,              &
-   !$acc           H_r_plus, H_r_minus, acceleration,                           &
-   !$acc           p_intersect_bot, p_intersect_top, one_plus_eta_edge,         &
-   !$acc           H_corr1, p_inc1, weight, ope_l, ope_r, el,                   &
-   !$acc           ul, ur, vl, vr, dpl, dpr, nxl, nyl, uu, vv,                  &
-   !$acc           udpl, udpr, vdpl, vdpr, uu_dp_flux_deficit, vv_dp_flux_deficit, &
-   !$acc           il, jl, kl, n, ivar, index, wq, hi, flux_x, flux_y,          &
-   !$acc           udp_flux, vdp_flux, H_face, flux_ul, flux_vl)                &
-   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f)
-   do kk = 1, nboun_valid_f
-
-      iface = ref%face_pack_list(kk)
-      el    = G%face(7,iface)
-
-      !$acc loop seq
-      do k = 1, nlayers_f
-         alpha_over_g(k) = init%alpha_mlswe(k)/gravity
-         g_over_alpha(k) = gravity/init%alpha_mlswe(k)
-      end do
-
-      qbl(1,:) = btp%ope_face_ave(1,:,iface)
-      qbl(2,:) = btp%uvb_face_ave(1,1,:,iface)
-      qbl(3,:) = btp%uvb_face_ave(2,1,:,iface)
-      qbr(1,:) = btp%ope_face_ave(2,:,iface)
-      qbr(2,:) = btp%uvb_face_ave(1,2,:,iface)
-      qbr(3,:) = btp%uvb_face_ave(2,2,:,iface)
-
-      !$acc loop seq
-      do iquad = 1, nq_f
-
-         nxl = mf%normal_vector_q(1,iquad,1,iface)
-         nyl = mf%normal_vector_q(2,iquad,1,iface)
-
-         ql = 0.0; qr = 0.0
-
-         !$acc loop seq
-         do k = 1, nlayers_f
-
-            index = nvarb_f*(k-1)
-
-            !$acc loop seq
-            do n = 1, ngl_f
-               hi = b%psiq(n,iquad)
-               !$acc loop seq
-               do ivar = 1, nvarb_f
-                  !Left Element
-                  ql(ivar,k) = ql(ivar,k) + hi*q_send(index+ivar,n,kk)
-                  !Right Element
-                  qr(ivar,k) = qr(ivar,k) + hi*q_recv(index+ivar,n,kk)
-               end do
-            end do
-
-            ! Compute the fluxes
-            dpl = qbl(1,iquad) * ql(1,k)
-            dpr = qbr(1,iquad) * qr(1,k)
-            ul = ql(2,k) + qbl(2,iquad)
-            ur = qr(2,k) + qbr(2,iquad)
-            vl = ql(3,k) + qbl(3,iquad)
-            vr = qr(3,k) + qbr(3,iquad)
-
-            uu = 0.5*(ul+ur)
-            vv = 0.5*(vl+vr)
-            udpl(k) = ul*dpl
-            udpr(k) = ur*dpr
-            vdpl(k) = vl*dpl
-            vdpr(k) = vr*dpr
-
-            if(uu*nxl > 0.0) then
-               udp_flux(1,iquad,k) = uu * (ul*dpl)
-               vdp_flux(1,iquad,k) = uu * (vl*dpl)
-            else
-               udp_flux(1,iquad,k) = uu * (ur*dpr)
-               vdp_flux(1,iquad,k) = uu * (vr*dpr)
-            endif
-            if(vv*nyl > 0.0) then
-               udp_flux(2,iquad,k) = vv * (ul*dpl)
-               vdp_flux(2,iquad,k) = vv * (vl*dpl)
-            else
-               udp_flux(2,iquad,k) = vv * (ur*dpr)
-               vdp_flux(2,iquad,k) = vv * (vr*dpr)
-            endif
-
-         enddo !k
-
-         uu_dp_flux_deficit(1) = btp%Qu_face_ave(1,iquad,iface) - sum(udp_flux(1,iquad,:))
-         uu_dp_flux_deficit(2) = btp%Qu_face_ave(2,iquad,iface) - sum(udp_flux(2,iquad,:))
-         vv_dp_flux_deficit(1) = btp%Qv_face_ave(1,iquad,iface) - sum(vdp_flux(1,iquad,:))
-         vv_dp_flux_deficit(2) = btp%Qv_face_ave(2,iquad,iface) - sum(vdp_flux(2,iquad,:))
-
-         !$acc loop seq
-         do k = 1, nlayers_f
-
-            ! Adjust the fluxes for the u-momentum equation
-            !x-direction
-            weight = abs(udpl(k)) / (sum(abs(udpl(:))+eps1))
-            if(uu_dp_flux_deficit(1)*nxl < 0.0) &
-               weight = abs(udpr(k)) / (sum(abs(udpr(:))+eps1))
-            udp_flux(1,iquad,k) = udp_flux(1,iquad,k) + weight * uu_dp_flux_deficit(1)
-
-            !y-direction
-            weight = abs(udpl(k)) / (sum(abs(udpl(:))+eps1))
-            if(uu_dp_flux_deficit(2)*nyl < 0.0) &
-               weight = abs(udpr(k)) / (sum(abs(udpr(:))+eps1))
-            udp_flux(2,iquad,k) = udp_flux(2,iquad,k) + weight * uu_dp_flux_deficit(2)
-
-            ! Adjust the fluxes for the v-momentum equation
-            !x-direction
-            weight = abs(vdpl(k)) / (sum(abs(vdpl(:))+eps1))
-            if(vv_dp_flux_deficit(1)*nxl < 0.0) &
-               weight = abs(vdpr(k)) / (sum(abs(vdpr(:))+eps1))
-            vdp_flux(1,iquad,k) = vdp_flux(1,iquad,k) + weight * vv_dp_flux_deficit(1)
-
-            !y-direction
-            weight = abs(vdpl(k)) / (sum(abs(vdpl(:))+eps1))
-            if(vv_dp_flux_deficit(2)*nyl < 0.0) &
-               weight = abs(vdpr(k)) / (sum(abs(vdpr(:))+eps1))
-            vdp_flux(2,iquad,k) = vdp_flux(2,iquad,k) + weight * vv_dp_flux_deficit(2)
-         end do
-
-         z_face = 0.0 ; p_face = 0.0
-         z_edge_plus = 0.0 ; z_edge_minus = 0.0
-         p_edge_plus = 0.0; p_edge_minus = 0.0
-
-         !Store Left Side Variables
-         ope_l = sqrt(btp%ope2_face_ave(1,iquad,iface))
-         ope_r = sqrt(btp%ope2_face_ave(2,iquad,iface))
-         p_face(1,1) = 0.0
-         p_face(2,1) = 0.0
-         !$acc loop seq
-         do k=1,nlayers_f
-            p_face(1,k+1) = p_face(1,k) + ope_l * ql(1,k)
-            p_face(2,k+1) = p_face(2,k) + ope_r * qr(1,k)
-         end do
-
-         one_plus_eta_edge = sqrt(btp%one_plus_eta_edge_2_ave(iquad,iface))
-         z_face(1,nlayers_f+1) = init%zbot_face(1,iquad,iface)
-         z_face(2,nlayers_f+1) = init%zbot_face(2,iquad,iface)
-         z_edge_plus(nlayers_f+1) = init%zbot_face(1,iquad,iface)
-         z_edge_minus(nlayers_f+1) = init%zbot_face(2,iquad,iface)
-         !$acc loop seq
-         do k=nlayers_f,1,-1
-            z_face(1,k) = z_face(1,k+1) + alpha_over_g(k) * (ope_l * ql(1,k))
-            z_face(2,k) = z_face(2,k+1) + alpha_over_g(k) * (ope_r * qr(1,k))
-            z_edge_plus(k) = z_edge_plus(k+1) + alpha_over_g(k) * &
-               (one_plus_eta_edge * ql(1,k))
-            z_edge_minus(k) = z_edge_minus(k+1) + alpha_over_g(k) * &
-               (one_plus_eta_edge * qr(1,k))
-         end do
-
-         p_edge_plus(2) = one_plus_eta_edge * ql(1,1)
-         p_edge_minus(2) = one_plus_eta_edge * qr(1,1)
-         !$acc loop seq
-         do k = 2,nlayers_f
-            p_edge_plus(k+1) = p_edge_plus(k) + one_plus_eta_edge * ql(1,k)
-            p_edge_minus(k+1) = p_edge_minus(k) + one_plus_eta_edge * qr(1,k)
-         end do
-
-         !$acc loop seq
-         do k = 1, nlayers_f
-
-            ! Computation from + side for layer k
-            H_r_plus = 0.5*init%alpha_mlswe(k)*(p_edge_plus(k+1)**2 - p_edge_plus(k)**2)
-
-            ! Computation from - side for layer k
-            H_r_minus = 0.0
-            !$acc loop seq
-            do ktemp = 1, nlayers_f
-
-               z_intersect_top = min(z_edge_minus(ktemp), z_edge_plus(k))
-               z_intersect_bot = max(z_edge_minus(ktemp+1), z_edge_plus(k+1))
-               dz_intersect = z_intersect_top - z_intersect_bot
-
-               if (dz_intersect > 0.0) then
-                  p_intersect_bot = p_edge_minus(ktemp+1) &
-                     - g_over_alpha(ktemp)*(z_intersect_bot - z_edge_minus(ktemp+1))
-                  p_intersect_top = p_edge_minus(ktemp+1) &
-                     - g_over_alpha(ktemp)*(z_intersect_top - z_edge_minus(ktemp+1))
-                  H_r_minus = H_r_minus + &
-                     0.5*init%alpha_mlswe(ktemp)*(p_intersect_bot**2 - p_intersect_top**2)
-
-               end if
-            end do
-            H_face(iquad,k) = 0.5*(H_r_plus + H_r_minus) !computation of H_r for the left side
-
-         end do !k
-
-         !$acc loop seq
-         do k = 1, nlayers_f-1          ! interface at the bottom of layer k
-            ! Corrections at the left side of a face.
-            p_inc1 = g_over_alpha(k)*(z_face(1,k+1) - z_edge_plus(k+1))
-            H_corr1 = 0.5 * init%alpha_mlswe(k) * ((p_face(1,k+1) &
-               + p_inc1)**2 - p_face(1,k+1)**2)
-            H_face(iquad,k) = H_face(iquad,k) - H_corr1
-            H_face(iquad,k+1) = H_face(iquad,k+1) + H_corr1
-
-         end do
-
-         ! Left side of face
-         weight = 1.0
-         acceleration = sum(H_face(iquad,:))
-         if(acceleration > 0.0) then
-            weight = btp%H_face_ave(iquad,iface) / acceleration
-         end if
-         H_face(iquad,:) = H_face(iquad,:) * weight
-
-         !$acc loop seq
-         do k = 1,nlayers_f
-            flux_ul(iquad,k) = nxl*(udp_flux(1,iquad,k) + H_face(iquad,k)) + nyl*udp_flux(2,iquad,k)
-            flux_vl(iquad,k) = nxl*vdp_flux(1,iquad,k) + nyl*(vdp_flux(2,iquad,k) + H_face(iquad,k))
-         enddo
-
-         uu_dp_flux_deficit(1) = btp%Qu_face_ave(1,iquad,iface) - sum(flux_ul(iquad,:))
-         vv_dp_flux_deficit(1) = btp%Qv_face_ave(1,iquad,iface) - sum(flux_vl(iquad,:))
-
-      end do ! iquad
-
-      ! Do Gauss-Lobatto Integration
-      !$acc loop seq
-      do k = 1,nlayers_f
-
-         !$acc loop seq
-         do iquad = 1, nq_f
-
-            wq = mf%jac_faceq(iquad,1,iface)
-
-            flux_x = flux_ul(iquad,k)
-            flux_y = flux_vl(iquad,k)
-
-            !$acc loop seq
-            do n = 1, ngl_f
-
-               hi = b%psiq(n,iquad)
-               il = mf%imapl(1,n,1,iface)
-               jl = mf%imapl(2,n,1,iface)
-               kl = mf%imapl(3,n,1,iface)
-               I = G%intma(il,jl,kl,el)
-
-               !$acc atomic update
-               rhs(1,I,k) = rhs(1,I,k) - wq*hi*flux_x
-               !$acc atomic update
-               rhs(2,I,k) = rhs(2,I,k) - wq*hi*flux_y
-            end do
-         end do
-      end do
-
-   end do !kk
-   !$acc end parallel loop
-   !$acc end data
-
-end subroutine create_nbhs_face_bcl_momentum
 
 subroutine create_nbhs_face_df_lap_bcl(G, inp, b, mf, par, btp, ref, tsp, rhs, q_send, q_recv, nlayers, multirate, nvel)
 

@@ -340,46 +340,6 @@ subroutine bcl_create_postcommunicator_continuity(G, inp, b, mf, par, btp, init,
 
 end subroutine bcl_create_postcommunicator_continuity
 
-subroutine bcl_create_postcommunicator_momentum(G, inp, b, mf, par, btp, init, ref, mpic, rhs)
-
-   use mod_grid,             only: grid
-   use mod_input,            only: input
-   use mod_basis,            only: basis
-   use mod_face,             only: face_CS
-   use mod_parallel,         only: parallel_CS
-   use mod_variables,        only: btp_CS
-   use mod_initial,          only: initial
-   use mod_ref,              only: mref
-   use mod_mpi_communicator, only: mpi_communicator
-
-   implicit none
-
-   type(grid),             intent(in)    :: G
-   type(input),            intent(in)    :: inp
-   type(basis),            intent(in)    :: b
-   type(face_CS),          intent(in)    :: mf
-   type(parallel_CS),      intent(in)    :: par
-   type(btp_CS),           intent(inout) :: btp
-   type(initial),          intent(in)    :: init
-   type(mref),             intent(inout) :: ref
-   type(mpi_communicator), intent(inout) :: mpic
-
-   !Global Arrays
-   real, dimension(2, G%npoin, inp%nlayers), intent(inout) :: rhs
-
-   ! DG - Discontinuous communicator
-
-   !To build inter-processor fluxes, All Procs Must Wait
-   call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
-
-   !Map Recv buffer to the boundary of the Receiver (unpack data)
-   call unpack_data_dg_general_bcl(G, b, inp, par, ref%q_send_bcl, ref%q_recv_bcl, ref%send_data_bcl, ref%recv_data_bcl, ref%nboun_valid)
-
-   !Build Inviscid Fluxes On Element Boundary
-   call create_nbhs_face_bcl_momentum(G, inp, b, mf, par, ref, btp, init, rhs, ref%q_send_bcl, ref%q_recv_bcl, 0)
-
-end subroutine bcl_create_postcommunicator_momentum
-
 subroutine bcl_create_rhs_lap_postcommunicator_df(G, inp, b, mf, par, btp, ref, mpic, tsp, rhs)
 
    use mod_grid,             only: grid
