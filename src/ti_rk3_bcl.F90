@@ -34,7 +34,7 @@ subroutine ti_rk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, q_
   use mod_layer_terms,       only: extract_qprime_df_face, layer_mom_boundary_df, extract_velocity
   use mod_initial_mlswe,    only: poslimiter, check_layer_thickness
   use mod_create_rhs_mlswe, only: bcl_apply_implicit_vertical_viscosity
-  use mod_btp_colloc,        only: btp_colloc_set_etacor, btp_colloc_measure
+  use mod_btp_colloc,        only: btp_colloc_set_etacor
 
   implicit none
 
@@ -151,9 +151,6 @@ subroutine ti_rk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, q_
     !$acc end kernels
 
   end do
-
-  ! btp_colloc_diag
-  if (inp%btp_colloc_diag) call btp_colloc_measure(G, inp, q_df, qb_df)
 
   ! Implicit inter-layer viscosity (ad_mlswe > 0), once per step
   call bcl_apply_implicit_vertical_viscosity(G, inp, b, mf, init, tsp, mt, bcl, q_df, qb_df)

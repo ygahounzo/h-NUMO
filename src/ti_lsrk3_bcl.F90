@@ -21,7 +21,7 @@ subroutine ti_lsrk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, 
   use mod_tensor,            only: tensor_CS
   use mod_variables,         only: bcl_CS, btp_CS
   use mod_splitting,         only: create_rhs_bcl
-  use mod_btp_colloc,        only: btp_colloc_set_etacor, btp_colloc_measure
+  use mod_btp_colloc,        only: btp_colloc_set_etacor
   use mod_rk_mlswe,          only: ti_barotropic_ssprk_mlswe
   use mod_barotropic_terms,  only: btp_bcl_coeffs_qdf
   use mod_ape,               only: ape_stage
@@ -112,9 +112,6 @@ subroutine ti_lsrk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, 
       end do
     end do
     !$acc end parallel loop
-
-    ! btp_colloc_diag
-    if (inp%btp_colloc_diag) call btp_colloc_measure(G, inp, q_df, qb_df)
 
     ! Wall BCs: enforce zero normal momentum at the wall (u.n = 0) and zero tangential
     call layer_mom_boundary_df(G, inp, b, mf, init, q_df)

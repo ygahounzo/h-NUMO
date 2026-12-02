@@ -16,10 +16,9 @@ module mod_btp_colloc
    private
 
    public :: btp_colloc_check, btp_colloc_begin, create_rhs_btp_colloc, &
-             btp_colloc_to_quad, btp_colloc_set_etacor, btp_colloc_measure, &
-             btp_colloc_report, btp_colloc_flux_match, btp_colloc_flux_match_quad
+             btp_colloc_to_quad, btp_colloc_set_etacor, btp_colloc_flux_match, &
+             btp_colloc_flux_match_quad
 
-   real    :: fix_max         = 0.0      ! max |p_b - sum dp_k|/p_b since last report
    real    :: colloc_ninv     = 1.0      ! 1/(number of sub-stages): sums -> averages
    real    :: wst             = 1.0      ! SSPRK weight of the current stage
    logical :: colloc_geom_set = .false.  ! GPU pair geometry is set
@@ -636,6 +635,9 @@ contains
 
       call flux_match_weights(b, pn, pw, fac)
 
+      ! Accumulators are filled on async queue 1
+      !$acc wait(1)
+
       if (.not. is_sphere_geometry(inp%geometry_type)) then
 
          ! Volume: x-flux along eta, y-flux along xi
@@ -801,6 +803,7 @@ contains
       type(btp_CS),    intent(inout) :: btp
 
       real    :: t1, t2, t3, hi, jac, det, a11, a12, a13, a21, a22, a23, a31, a32, a33, gq, un, d
+      real    :: wqx(b%nqx), wqy(b%nqy), wqf(b%nq)   ! quadrature weights
       integer :: ie, iqx, iqy, iquad, iface, n, m, I, Iq, ngl_l, nqx_l, nqy_l, nq_l, nelem_l, nface_l
 
       if (.not. is_sphere_geometry(inp%geometry_type)) return
@@ -811,12 +814,18 @@ contains
       nq_l    = b%nq
       nelem_l = G%nelem
       nface_l = G%nface
+      wqx     = b%wnqx(:)
+      wqy     = b%wnqy(:)
+      wqf     = b%wnq(:)
+
+      ! Interpolation (btp_colloc_to_quad) runs on async queue 1
+      !$acc wait(1)
 
       !$acc parallel loop gang vector collapse(3)                                                  &
-      !$acc    present(G%intma, G%intma_dg_quad, b%psiqx, b%psiqy, b%wnqx, b%wnqy, tsp%wjac,         &
+      !$acc    present(G%intma, G%intma_dg_quad, b%psiqx, b%psiqy, tsp%wjac,                         &
       !$acc            mt%ksiq_x, mt%ksiq_y, mt%ksiq_z, mt%etaq_x, mt%etaq_y, mt%etaq_z,             &
       !$acc            mt%zetaq_x, mt%zetaq_y, mt%zetaq_z, btp%flux_match_df, btp%btp_mass_flux_ave)              &
-      !$acc    private(Iq, I, n, m, hi, t1, t2, t3, jac, det, a11, a12, a13, a21, a22, a23, a31, a32, a33)
+      !$acc    copyin(wqx, wqy) private(Iq, I, n, m, hi, t1, t2, t3, jac, det, a11, a12, a13, a21, a22, a23, a31, a32, a33)
       do ie = 1, nelem_l
          do iqy = 1, nqy_l
             do iqx = 1, nqx_l
@@ -834,7 +843,7 @@ contains
                   end do
                end do
 
-               jac = tsp%wjac(Iq) / (b%wnqx(iqx) * b%wnqy(iqy))
+               jac = tsp%wjac(Iq) / (wqx(iqx) * wqy(iqy))
                a11 = jac*mt%ksiq_x(iqx,iqy,1,ie);   a12 = jac*mt%ksiq_y(iqx,iqy,1,ie);   a13 = jac*mt%ksiq_z(iqx,iqy,1,ie)
                a21 = jac*mt%etaq_x(iqx,iqy,1,ie);   a22 = jac*mt%etaq_y(iqx,iqy,1,ie);   a23 = jac*mt%etaq_z(iqx,iqy,1,ie)
                a31 = jac*mt%zetaq_x(iqx,iqy,1,ie);  a32 = jac*mt%zetaq_y(iqx,iqy,1,ie);  a33 = jac*mt%zetaq_z(iqx,iqy,1,ie)
@@ -853,8 +862,8 @@ contains
       !$acc end parallel loop
 
       !$acc parallel loop gang vector collapse(2)                                                  &
-      !$acc    present(b%psiq, b%wnq, mf%normal_vector_q, mf%jac_faceq, btp%flux_match_face_df, btp%btp_mass_flux_face_ave) &
-      !$acc    private(n, gq, un, d)
+      !$acc    present(b%psiq, mf%normal_vector_q, mf%jac_faceq, btp%flux_match_face_df, btp%btp_mass_flux_face_ave) &
+      !$acc    copyin(wqf) private(n, gq, un, d)
       do iface = 1, nface_l
          do iquad = 1, nq_l
             gq = 0.0
@@ -864,7 +873,7 @@ contains
             un = mf%normal_vector_q(1, iquad, 1, iface) * btp%btp_mass_flux_face_ave(1, iquad, iface) &
                + mf%normal_vector_q(2, iquad, 1, iface) * btp%btp_mass_flux_face_ave(2, iquad, iface) &
                + mf%normal_vector_q(3, iquad, 1, iface) * btp%btp_mass_flux_face_ave(3, iquad, iface)
-            d  = gq * b%wnq(iquad) / mf%jac_faceq(iquad, 1, iface) - un
+            d  = gq * wqf(iquad) / mf%jac_faceq(iquad, 1, iface) - un
             btp%btp_mass_flux_face_ave(1, iquad, iface) = btp%btp_mass_flux_face_ave(1, iquad, iface) &
                                                         + d * mf%normal_vector_q(1, iquad, 1, iface)
             btp%btp_mass_flux_face_ave(2, iquad, iface) = btp%btp_mass_flux_face_ave(2, iquad, iface) &
@@ -942,58 +951,6 @@ contains
       !$acc end parallel loop
 
    end subroutine btp_colloc_set_etacor
-
-   subroutine btp_colloc_measure(G, inp, q_df, qb_df)
-
-      ! btp_colloc_diag: max |p_b - sum dp_k|/p_b
-
-      use mod_grid,  only: grid
-      use mod_input, only: input
-
-      implicit none
-
-      type(grid),  intent(in) :: G
-      type(input), intent(in) :: inp
-
-      real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in) :: q_df
-      real, dimension(inp%nvar_btp,G%npoin),             intent(in) :: qb_df
-
-      integer :: I
-      real    :: s
-
-      do I = 1, G%npoin
-         s = sum(q_df(1,I,:))
-         if (qb_df(1,I) > 0.0) fix_max = max(fix_max, abs(qb_df(1,I) - s) / qb_df(1,I))
-      end do
-
-   end subroutine btp_colloc_measure
-
-   subroutine btp_colloc_report(inp, itime)
-
-      ! Print max |p_b - sum dp_k|/p_b since the last call
-
-      use mpi
-      use mod_input,         only: input
-      use mod_mpi_utilities, only: irank, irank0, MPI_PRECISION
-
-      implicit none
-
-      type(input), intent(in) :: inp
-      integer,     intent(in) :: itime
-
-      real    :: gmax
-      integer :: ierr
-
-      if (.not. inp%btp_colloc_diag) return
-
-      call mpi_reduce(fix_max, gmax, 1, MPI_PRECISION, MPI_MAX, 0, MPI_COMM_WORLD, ierr)
-
-      if (irank == irank0) write(*,'(a,i8,a,es10.3)') ' btp_collocation: step ', itime, &
-         '  max |p_b - sum dp_k|/p_b since last report = ', gmax
-
-      fix_max = 0.0
-
-   end subroutine btp_colloc_report
 
    subroutine btp_colloc_volume_cpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
       ! Collocated volume term (CPU): physics of create_rhs_btp_volume_qdf_qp at the

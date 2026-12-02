@@ -277,9 +277,9 @@ contains
         real, dimension(inp%nlayers+1) :: pprime_temp, z
         real :: tempbot, weight, acceleration, pbq
         real, dimension(3) :: qp, qb
-        real, dimension(inp%nlayers) :: temp_uu, temp_vv, H_tmp, u_udp, v_vdp, udp, vdp, dp
+        real, dimension(inp%nlayers) :: H_tmp, u_udp, v_vdp, udp, vdp, dp
         real, dimension(2,inp%nlayers) :: u_vdp
-        real :: p_tmp(inp%nlayers+1), u, v, weightq, one_over_sumuq, one_over_sumvq
+        real :: p_tmp(inp%nlayers+1), u, v, weightq
         real :: uu_dp_deficitq, uv_dp_deficitq, vu_dp_deficitq, vv_dp_deficitq, gradz(2,inp%nlayers+1)
         real, parameter :: eps1 = 1.0e-20
         real :: flux(3,3)
@@ -312,11 +312,11 @@ contains
         !$acc end kernels
 
         !$acc parallel loop gang                                                        &
-        !$acc   private(pprime_temp, z, qp, qb, temp_uu, temp_vv, H_tmp,              &
+        !$acc   private(pprime_temp, z, qp, qb, H_tmp,                                &
         !$acc           u_udp, v_vdp, u_vdp, udp, vdp, dp, p_tmp, gradz, flux,        &
         !$acc           wq, hi, dhdx, dhdy, tau_wind_u, tau_wind_v, temp1,             &
         !$acc           Hq, source_x, source_y, pbq, tempbot, weight, acceleration,   &
-        !$acc           u, v, weightq, one_over_sumuq, one_over_sumvq,                 &
+        !$acc           u, v, weightq,                                                 &
         !$acc           uu_dp_deficitq, uv_dp_deficitq, vu_dp_deficitq, vv_dp_deficitq, &
         !$acc           k, I, ip)                                 &
         !$acc   firstprivate(Pstress, Pbstress, npoin_q_l, npts_l, nlayers_l, cor_fac_l)
@@ -324,7 +324,6 @@ contains
 
             p_tmp(1)       = 0.0
             pprime_temp(:) = 0.0
-            temp_uu = 0.0; temp_vv = 0.0
 
             !$acc loop seq
             do k = 1, nlayers_l
@@ -356,9 +355,6 @@ contains
                 u_vdp(1,k) = v * udp(k)
                 u_vdp(2,k) = u * vdp(k)
 
-                temp_uu(k) = abs(udp(k)) + eps1
-                temp_vv(k) = abs(vdp(k)) + eps1
-
                 pprime_temp(k+1) = pprime_temp(k) + qp(1)
             end do
 
@@ -384,19 +380,15 @@ contains
             vu_dp_deficitq = btp%Qv_ave(1,Iq) - sum(u_vdp(2,:))
             vv_dp_deficitq = btp%Qv_ave(2,Iq) - sum(v_vdp(:))
 
-            one_over_sumuq = 1.0/sum(temp_uu(:))
-            one_over_sumvq = 1.0/sum(temp_vv(:))
-
             wq = tsp%wjac(Iq)
 
             !$acc loop seq
             do k = 1, nlayers_l
 
-                weightq    = temp_uu(k) * one_over_sumuq
+                ! Momentum-flux deficits by thickness, as the mass flux
+                weightq    = dp(k) / sum(dp(:))
                 u_udp(k)   = u_udp(k)   + weightq * uu_dp_deficitq
                 u_vdp(1,k) = u_vdp(1,k) + weightq * uv_dp_deficitq
-
-                weightq    = temp_vv(k) * one_over_sumvq
                 u_vdp(2,k) = u_vdp(2,k) + weightq * vu_dp_deficitq
                 v_vdp(k)   = v_vdp(k)   + weightq * vv_dp_deficitq
 
@@ -502,8 +494,7 @@ contains
         real :: dp(inp%nlayers)
         real :: uu_dp_deficitq(3), vv_dp_deficitq(3), ww_dp_deficitq(3)
         real :: gradz(3, inp%nlayers+1)
-        real :: u, v, w, weightq, weight_dp
-        real :: one_over_sumuq, one_over_sumvq, one_over_sumwq
+        real :: u, v, w, weight_dp
         real :: flux(3,4)
         real, parameter :: eps1 = 1.0e-20
         logical :: is_dry
@@ -512,8 +503,8 @@ contains
         integer :: ie, n, m, iqx, iqy, nelem_l, nglx_l, nqx_l, ngly_l, nqy_l
         real    :: h_e, h_n, kx, ky, kz, ex, ey, ez, zx, zy, zz, r1, r2, r3, r4
         real    :: s_ope2, alpha_k, dry_k, c_k, p_k, p_k1, pp_k, pp_k1, H_k, sum_H
-        real    :: dp_k, udp_k, vdp_k, wdp_k, tuu_k, tvv_k, tww_k
-        real    :: sum_udp, sum_vdp, sum_wdp, sum_adp, sum_tuu, sum_tvv, sum_tww
+        real    :: dp_k, udp_k, vdp_k, wdp_k
+        real    :: sum_udp, sum_vdp, sum_wdp, sum_adp
         real    :: uu_k(3), vv_k(3), ww_k(3), S_uu(3), S_vv(3), S_ww(3)
         real    :: Gc(3), Gsum(3), Gzb(3), gz_k(3), gz_k1(3)
         real    :: Pstress_l, Pbstress_l
@@ -557,11 +548,10 @@ contains
         !$acc   private(Iq, ip, n, m, I, k, hi, h_e, h_n, dhdx, dhdy, dhdz, &
         !$acc           kx, ky, kz, ex, ey, ez, zx, zy, zz, wq, qp, qb, flux, is_dry,    &
         !$acc           s_ope2, alpha_k, dry_k, c_k, p_k, p_k1, pp_k, pp_k1, H_k, sum_H, &
-        !$acc           dp_k, udp_k, vdp_k, wdp_k, tuu_k, tvv_k, tww_k, u, v, w,       &
-        !$acc           sum_udp, sum_vdp, sum_wdp, sum_adp, sum_tuu, sum_tvv, sum_tww, &
+        !$acc           dp_k, udp_k, vdp_k, wdp_k, u, v, w,                            &
+        !$acc           sum_udp, sum_vdp, sum_wdp, sum_adp,                            &
         !$acc           uu_k, vv_k, ww_k, S_uu, S_vv, S_ww, Gc, Gsum, Gzb, gz_k, gz_k1, &
         !$acc           uu_dp_deficitq, vv_dp_deficitq, ww_dp_deficitq,                 &
-        !$acc           one_over_sumuq, one_over_sumvq, one_over_sumwq, weightq,       &
         !$acc           weight, weight_dp, Hq, pbq, temp1, tau_wind_u, tau_wind_v,     &
         !$acc           tempbot, source_x, source_y, source_z, cfx, cfy, cfz)           &
         !$acc   firstprivate(Pstress_l, Pbstress_l, npts_l, nlayers_l, nglx_l, nqx_l, nqy_l, &
@@ -611,7 +601,6 @@ contains
             ! Pass 1: column sums
             p_k = 0.0;  sum_H = 0.0
             sum_udp = 0.0;  sum_vdp = 0.0;  sum_wdp = 0.0;  sum_adp = 0.0
-            sum_tuu = 0.0;  sum_tvv = 0.0;  sum_tww = 0.0
             S_uu(1) = 0.0;  S_uu(2) = 0.0;  S_uu(3) = 0.0
             S_vv(1) = 0.0;  S_vv(2) = 0.0;  S_vv(3) = 0.0
             S_ww(1) = 0.0;  S_ww(2) = 0.0;  S_ww(3) = 0.0
@@ -652,9 +641,7 @@ contains
 
                 dp_k    = qp(1) * qb(1)
                 sum_adp = sum_adp + abs(dp_k)
-                if (is_dry) then
-                    sum_tuu = sum_tuu + eps1;  sum_tvv = sum_tvv + eps1;  sum_tww = sum_tww + eps1
-                else
+                if (.not. is_dry) then
                     u = qp(2) + qb(2);  v = qp(3) + qb(3);  w = qp(4) + qb(4)
                     udp_k = u*dp_k;  vdp_k = v*dp_k;  wdp_k = w*dp_k
                     sum_udp = sum_udp + udp_k
@@ -663,9 +650,6 @@ contains
                     S_uu(1) = S_uu(1) + u*udp_k;  S_uu(2) = S_uu(2) + v*udp_k;  S_uu(3) = S_uu(3) + w*udp_k
                     S_vv(1) = S_vv(1) + u*vdp_k;  S_vv(2) = S_vv(2) + v*vdp_k;  S_vv(3) = S_vv(3) + w*vdp_k
                     S_ww(1) = S_ww(1) + u*wdp_k;  S_ww(2) = S_ww(2) + v*wdp_k;  S_ww(3) = S_ww(3) + w*wdp_k
-                    sum_tuu = sum_tuu + abs(udp_k) + eps1
-                    sum_tvv = sum_tvv + abs(vdp_k) + eps1
-                    sum_tww = sum_tww + abs(wdp_k) + eps1
                 end if
             end do
 
@@ -679,10 +663,6 @@ contains
             ww_dp_deficitq(1) = btp%Qw_ave(1,Iq) - S_ww(1)
             ww_dp_deficitq(2) = btp%Qw_ave(2,Iq) - S_ww(2)
             ww_dp_deficitq(3) = btp%Qw_ave(3,Iq) - S_ww(3)
-
-            one_over_sumuq = 1.0/sum_tuu
-            one_over_sumvq = 1.0/sum_tvv
-            one_over_sumwq = 1.0/sum_tww
 
             weight = 1.0
             if (sum_H > 0.0) weight = btp%H_ave(Iq) / sum_H
@@ -730,16 +710,12 @@ contains
                     uu_k(1) = 0.0;  uu_k(2) = 0.0;  uu_k(3) = 0.0
                     vv_k(1) = 0.0;  vv_k(2) = 0.0;  vv_k(3) = 0.0
                     ww_k(1) = 0.0;  ww_k(2) = 0.0;  ww_k(3) = 0.0
-                    tuu_k = eps1;  tvv_k = eps1;  tww_k = eps1
                 else
                     u = qp(2) + qb(2);  v = qp(3) + qb(3);  w = qp(4) + qb(4)
                     udp_k = u*dp_k;  vdp_k = v*dp_k;  wdp_k = w*dp_k
                     uu_k(1) = u*udp_k;  uu_k(2) = v*udp_k;  uu_k(3) = w*udp_k
                     vv_k(1) = u*vdp_k;  vv_k(2) = v*vdp_k;  vv_k(3) = w*vdp_k
                     ww_k(1) = u*wdp_k;  ww_k(2) = v*wdp_k;  ww_k(3) = w*wdp_k
-                    tuu_k = abs(udp_k) + eps1
-                    tvv_k = abs(vdp_k) + eps1
-                    tww_k = abs(wdp_k) + eps1
                 end if
 
                 ! Interface gradient below this layer
@@ -755,20 +731,17 @@ contains
 
                 ! Deficits to wet layers only
                 if (dp_k > dry_k) then
-                    weightq = tuu_k*one_over_sumuq
-                    uu_k(1) = uu_k(1) + weightq*uu_dp_deficitq(1)
-                    uu_k(2) = uu_k(2) + weightq*uu_dp_deficitq(2)
-                    uu_k(3) = uu_k(3) + weightq*uu_dp_deficitq(3)
-                    weightq = tvv_k*one_over_sumvq
-                    vv_k(1) = vv_k(1) + weightq*vv_dp_deficitq(1)
-                    vv_k(2) = vv_k(2) + weightq*vv_dp_deficitq(2)
-                    vv_k(3) = vv_k(3) + weightq*vv_dp_deficitq(3)
-                    weightq = tww_k*one_over_sumwq
-                    ww_k(1) = ww_k(1) + weightq*ww_dp_deficitq(1)
-                    ww_k(2) = ww_k(2) + weightq*ww_dp_deficitq(2)
-                    ww_k(3) = ww_k(3) + weightq*ww_dp_deficitq(3)
-
                     weight_dp = abs(dp_k) / (sum_adp + eps1)
+                    uu_k(1) = uu_k(1) + weight_dp*uu_dp_deficitq(1)
+                    uu_k(2) = uu_k(2) + weight_dp*uu_dp_deficitq(2)
+                    uu_k(3) = uu_k(3) + weight_dp*uu_dp_deficitq(3)
+                    vv_k(1) = vv_k(1) + weight_dp*vv_dp_deficitq(1)
+                    vv_k(2) = vv_k(2) + weight_dp*vv_dp_deficitq(2)
+                    vv_k(3) = vv_k(3) + weight_dp*vv_dp_deficitq(3)
+                    ww_k(1) = ww_k(1) + weight_dp*ww_dp_deficitq(1)
+                    ww_k(2) = ww_k(2) + weight_dp*ww_dp_deficitq(2)
+                    ww_k(3) = ww_k(3) + weight_dp*ww_dp_deficitq(3)
+
                     flux(1,1) = udp_k + weight_dp*(btp%btp_mass_flux_ave(1,Iq) - sum_udp)
                     flux(2,1) = vdp_k + weight_dp*(btp%btp_mass_flux_ave(2,Iq) - sum_vdp)
                     flux(3,1) = wdp_k + weight_dp*(btp%btp_mass_flux_ave(3,Iq) - sum_wdp)
@@ -895,12 +868,10 @@ contains
         real :: qp(4), qb(4)
         real :: dp(inp%nlayers), dpp(inp%nlayers), udp(inp%nlayers), vdp(inp%nlayers), wdp(inp%nlayers)
         real :: H_tmp(inp%nlayers)
-        real :: temp_uu(inp%nlayers), temp_vv(inp%nlayers), temp_ww(inp%nlayers)
         real :: u_udp(3,inp%nlayers), v_vdp(3,inp%nlayers), w_wdp(3,inp%nlayers)
         real :: uu_dp_deficitq(3), vv_dp_deficitq(3), ww_dp_deficitq(3)
         real :: gradz(3, inp%nlayers+1)
-        real :: u, v, w, weightq, weight_dp
-        real :: one_over_sumuq, one_over_sumvq, one_over_sumwq
+        real :: u, v, w, weight_dp
         real :: flux(3,4)
         real, parameter :: eps1 = 1.0e-20
         logical :: is_dry
@@ -933,7 +904,6 @@ contains
 
             p_tmp(1)       = 0.0
             pprime_temp(1:nlayers_l+1) = 0.0
-            temp_uu(1:nlayers_l) = 0.0;  temp_vv(1:nlayers_l) = 0.0;  temp_ww(1:nlayers_l) = 0.0
 
             ! Layer loop 1: primed state, velocities, momentum fluxes
             do k = 1, nlayers_l
@@ -968,7 +938,6 @@ contains
                     u_udp(1,k) = 0.0;  u_udp(2,k) = 0.0;  u_udp(3,k) = 0.0
                     v_vdp(1,k) = 0.0;  v_vdp(2,k) = 0.0;  v_vdp(3,k) = 0.0
                     w_wdp(1,k) = 0.0;  w_wdp(2,k) = 0.0;  w_wdp(3,k) = 0.0
-                    temp_uu(k) = eps1;  temp_vv(k) = eps1;  temp_ww(k) = eps1
                 else
                     u = qp(2) + qb(2)
                     v = qp(3) + qb(3)
@@ -979,10 +948,6 @@ contains
                     u_udp(1,k) = u*udp(k);  u_udp(2,k) = v*udp(k);  u_udp(3,k) = w*udp(k)
                     v_vdp(1,k) = u*vdp(k);  v_vdp(2,k) = v*vdp(k);  v_vdp(3,k) = w*vdp(k)
                     w_wdp(1,k) = u*wdp(k);  w_wdp(2,k) = v*wdp(k);  w_wdp(3,k) = w*wdp(k)
-
-                    temp_uu(k) = abs(udp(k)) + eps1
-                    temp_vv(k) = abs(vdp(k)) + eps1
-                    temp_ww(k) = abs(wdp(k)) + eps1
                 end if
 
                 pprime_temp(k+1) = pprime_temp(k) + qp(1)
@@ -1019,9 +984,6 @@ contains
             ww_dp_deficitq(2) = btp%Qw_ave(2,Iq) - sum(w_wdp(2,1:nlayers_l))
             ww_dp_deficitq(3) = btp%Qw_ave(3,Iq) - sum(w_wdp(3,1:nlayers_l))
 
-            one_over_sumuq = 1.0/sum(temp_uu(1:nlayers_l))
-            one_over_sumvq = 1.0/sum(temp_vv(1:nlayers_l))
-            one_over_sumwq = 1.0/sum(temp_ww(1:nlayers_l))
 
             wq = tsp%wjac(Iq)
 
@@ -1030,20 +992,18 @@ contains
 
                 ! Deficits to wet layers only
                 if (dp(k) > (gravity/init%alpha_mlswe(k)) * inp%dry_cutoff) then
-                    weightq = temp_uu(k)*one_over_sumuq
-                    u_udp(1,k) = u_udp(1,k) + weightq*uu_dp_deficitq(1)
-                    u_udp(2,k) = u_udp(2,k) + weightq*uu_dp_deficitq(2)
-                    u_udp(3,k) = u_udp(3,k) + weightq*uu_dp_deficitq(3)
+                    weight_dp  = abs(dp(k)) / (sum(abs(dp(1:nlayers_l))) + eps1)
+                    u_udp(1,k) = u_udp(1,k) + weight_dp*uu_dp_deficitq(1)
+                    u_udp(2,k) = u_udp(2,k) + weight_dp*uu_dp_deficitq(2)
+                    u_udp(3,k) = u_udp(3,k) + weight_dp*uu_dp_deficitq(3)
 
-                    weightq = temp_vv(k)*one_over_sumvq
-                    v_vdp(1,k) = v_vdp(1,k) + weightq*vv_dp_deficitq(1)
-                    v_vdp(2,k) = v_vdp(2,k) + weightq*vv_dp_deficitq(2)
-                    v_vdp(3,k) = v_vdp(3,k) + weightq*vv_dp_deficitq(3)
+                    v_vdp(1,k) = v_vdp(1,k) + weight_dp*vv_dp_deficitq(1)
+                    v_vdp(2,k) = v_vdp(2,k) + weight_dp*vv_dp_deficitq(2)
+                    v_vdp(3,k) = v_vdp(3,k) + weight_dp*vv_dp_deficitq(3)
 
-                    weightq = temp_ww(k)*one_over_sumwq
-                    w_wdp(1,k) = w_wdp(1,k) + weightq*ww_dp_deficitq(1)
-                    w_wdp(2,k) = w_wdp(2,k) + weightq*ww_dp_deficitq(2)
-                    w_wdp(3,k) = w_wdp(3,k) + weightq*ww_dp_deficitq(3)
+                    w_wdp(1,k) = w_wdp(1,k) + weight_dp*ww_dp_deficitq(1)
+                    w_wdp(2,k) = w_wdp(2,k) + weight_dp*ww_dp_deficitq(2)
+                    w_wdp(3,k) = w_wdp(3,k) + weight_dp*ww_dp_deficitq(3)
                 end if
 
                 ! Scale Hq to the barotropic H (not for dry layers)
@@ -1299,15 +1259,15 @@ contains
                 dp_flux(1,k,iquad) = dp_flux(1,k,iquad) + weight * dp_deficit(1)
                 dp_flux(2,k,iquad) = dp_flux(2,k,iquad) + weight * dp_deficit(2)
 
-                weight = abs(udpl(k)) / (sum(abs(udpl(:))+eps1))
+                weight = dp_lr(1,k) / (sum(abs(dp_lr(1,:))+eps1))
                 if ((uu_dp_flux_deficit(1)*nxl + uu_dp_flux_deficit(2)*nyl) < 0.0) &
-                    weight = abs(udpr(k)) / (sum(abs(udpr(:))+eps1))
+                    weight = dp_lr(2,k) / (sum(abs(dp_lr(2,:))+eps1))
                 udp_flux(1,k,iquad) = udp_flux(1,k,iquad) + weight * uu_dp_flux_deficit(1)
                 udp_flux(2,k,iquad) = udp_flux(2,k,iquad) + weight * uu_dp_flux_deficit(2)
 
-                weight = abs(vdpl(k)) / (sum(abs(vdpl(:))+eps1))
+                weight = dp_lr(1,k) / (sum(abs(dp_lr(1,:))+eps1))
                 if ((vv_dp_flux_deficit(1)*nxl + vv_dp_flux_deficit(2)*nyl) < 0.0) &
-                    weight = abs(vdpr(k)) / (sum(abs(vdpr(:))+eps1))
+                    weight = dp_lr(2,k) / (sum(abs(dp_lr(2,:))+eps1))
                 vdp_flux(1,k,iquad) = vdp_flux(1,k,iquad) + weight * vv_dp_flux_deficit(1)
                 vdp_flux(2,k,iquad) = vdp_flux(2,k,iquad) + weight * vv_dp_flux_deficit(2)
             end do
@@ -1520,7 +1480,7 @@ contains
 
         real :: ql(4), qr(4), pfl, pfr, pfl1, pfr1   ! layer work arrays: bcl%sf_*
         real :: s_fdp(3), s_fu(3), s_fv(3), s_fw(3)
-        real :: s_adl, s_adr, s_aul, s_aur, s_avl, s_avr, s_awl, s_awr
+        real :: s_adl, s_adr
         integer :: iv, nfq
         real, dimension(4)               :: qbl, qbr
         integer :: iface, k, iquad, ktemp, I, ifq
@@ -1558,7 +1518,7 @@ contains
         ! One thread per (face, quadrature point)
         !$acc parallel loop gang vector                                 &
         !$acc   private(qbl, qbr, ql, qr, pfl, pfr, pfl1, pfr1, iv, s_fdp, s_fu, s_fv, s_fw,                                       &
-        !$acc           s_adl, s_adr, s_aul, s_aur, s_avl, s_avr, s_awl, s_awr,                      &
+        !$acc           s_adl, s_adr,                                                                &
         !$acc           uu_dp_flux_deficit, vv_dp_flux_deficit, ww_dp_flux_deficit, dp_deficit,      &
         !$acc           iface, el, er, k, iquad, ktemp, I, il, jl, ir, jr, kl, kr, n,                &
         !$acc           nxl, nyl, nzl, wq, hi, uu, vv, ww, un,                                       &
@@ -1717,8 +1677,7 @@ contains
 
             ! Column sums
             s_fdp(1:3) = 0.0;  s_fu(1:3) = 0.0;  s_fv(1:3) = 0.0;  s_fw(1:3) = 0.0
-            s_adl = 0.0;  s_adr = 0.0;  s_aul = 0.0;  s_aur = 0.0
-            s_avl = 0.0;  s_avr = 0.0;  s_awl = 0.0;  s_awr = 0.0
+            s_adl = 0.0;  s_adr = 0.0
             !$acc loop seq
             do k = 1, nlayers_f
                 !$acc loop seq
@@ -1730,12 +1689,6 @@ contains
                 end do
                 s_adl = s_adl + (abs((qbl(1)*bcl%sf_hl(ifq,k))) + eps1)
                 s_adr = s_adr + (abs((qbr(1)*bcl%sf_hr(ifq,k))) + eps1)
-                s_aul = s_aul + (abs(bcl%sf_mdl(ifq,1,k)) + eps1)
-                s_aur = s_aur + (abs(bcl%sf_mdr(ifq,1,k)) + eps1)
-                s_avl = s_avl + (abs(bcl%sf_mdl(ifq,2,k)) + eps1)
-                s_avr = s_avr + (abs(bcl%sf_mdr(ifq,2,k)) + eps1)
-                s_awl = s_awl + (abs(bcl%sf_mdl(ifq,3,k)) + eps1)
-                s_awr = s_awr + (abs(bcl%sf_mdr(ifq,3,k)) + eps1)
             end do
 
             uu_dp_flux_deficit(1) = btp%Qu_face_ave(1,iquad,iface) - s_fu(1)
@@ -1762,23 +1715,23 @@ contains
                 bcl%sf_fdp(ifq,2,k) = bcl%sf_fdp(ifq,2,k) + weight * dp_deficit(2)
                 bcl%sf_fdp(ifq,3,k) = bcl%sf_fdp(ifq,3,k) + weight * dp_deficit(3)
 
-                weight = abs(bcl%sf_mdl(ifq,1,k)) / s_aul
+                weight = (qbl(1)*bcl%sf_hl(ifq,k)) / s_adl
                 if ((uu_dp_flux_deficit(1)*nxl + uu_dp_flux_deficit(2)*nyl + uu_dp_flux_deficit(3)*nzl) < 0.0) &
-                    weight = abs(bcl%sf_mdr(ifq,1,k)) / s_aur
+                    weight = (qbr(1)*bcl%sf_hr(ifq,k)) / s_adr
                 bcl%sf_fu(ifq,1,k) = bcl%sf_fu(ifq,1,k) + weight * uu_dp_flux_deficit(1)
                 bcl%sf_fu(ifq,2,k) = bcl%sf_fu(ifq,2,k) + weight * uu_dp_flux_deficit(2)
                 bcl%sf_fu(ifq,3,k) = bcl%sf_fu(ifq,3,k) + weight * uu_dp_flux_deficit(3)
 
-                weight = abs(bcl%sf_mdl(ifq,2,k)) / s_avl
+                weight = (qbl(1)*bcl%sf_hl(ifq,k)) / s_adl
                 if ((vv_dp_flux_deficit(1)*nxl + vv_dp_flux_deficit(2)*nyl + vv_dp_flux_deficit(3)*nzl) < 0.0) &
-                    weight = abs(bcl%sf_mdr(ifq,2,k)) / s_avr
+                    weight = (qbr(1)*bcl%sf_hr(ifq,k)) / s_adr
                 bcl%sf_fv(ifq,1,k) = bcl%sf_fv(ifq,1,k) + weight * vv_dp_flux_deficit(1)
                 bcl%sf_fv(ifq,2,k) = bcl%sf_fv(ifq,2,k) + weight * vv_dp_flux_deficit(2)
                 bcl%sf_fv(ifq,3,k) = bcl%sf_fv(ifq,3,k) + weight * vv_dp_flux_deficit(3)
 
-                weight = abs(bcl%sf_mdl(ifq,3,k)) / s_awl
+                weight = (qbl(1)*bcl%sf_hl(ifq,k)) / s_adl
                 if ((ww_dp_flux_deficit(1)*nxl + ww_dp_flux_deficit(2)*nyl + ww_dp_flux_deficit(3)*nzl) < 0.0) &
-                    weight = abs(bcl%sf_mdr(ifq,3,k)) / s_awr
+                    weight = (qbr(1)*bcl%sf_hr(ifq,k)) / s_adr
                 bcl%sf_fw(ifq,1,k) = bcl%sf_fw(ifq,1,k) + weight * ww_dp_flux_deficit(1)
                 bcl%sf_fw(ifq,2,k) = bcl%sf_fw(ifq,2,k) + weight * ww_dp_flux_deficit(2)
                 bcl%sf_fw(ifq,3,k) = bcl%sf_fw(ifq,3,k) + weight * ww_dp_flux_deficit(3)
@@ -2178,23 +2131,23 @@ contains
                 dp_flux(2,k) = dp_flux(2,k) + weight * dp_deficit(2)
                 dp_flux(3,k) = dp_flux(3,k) + weight * dp_deficit(3)
 
-                weight = abs(udpl(k)) / (sum(abs(udpl(1:nlayers_f))+eps1))
+                weight = dp_lr(1,k) / (sum(abs(dp_lr(1,1:nlayers_f))+eps1))
                 if ((uu_dp_flux_deficit(1)*nxl + uu_dp_flux_deficit(2)*nyl + uu_dp_flux_deficit(3)*nzl) < 0.0) &
-                    weight = abs(udpr(k)) / (sum(abs(udpr(1:nlayers_f))+eps1))
+                    weight = dp_lr(2,k) / (sum(abs(dp_lr(2,1:nlayers_f))+eps1))
                 udp_flux(1,k) = udp_flux(1,k) + weight * uu_dp_flux_deficit(1)
                 udp_flux(2,k) = udp_flux(2,k) + weight * uu_dp_flux_deficit(2)
                 udp_flux(3,k) = udp_flux(3,k) + weight * uu_dp_flux_deficit(3)
 
-                weight = abs(vdpl(k)) / (sum(abs(vdpl(1:nlayers_f))+eps1))
+                weight = dp_lr(1,k) / (sum(abs(dp_lr(1,1:nlayers_f))+eps1))
                 if ((vv_dp_flux_deficit(1)*nxl + vv_dp_flux_deficit(2)*nyl + vv_dp_flux_deficit(3)*nzl) < 0.0) &
-                    weight = abs(vdpr(k)) / (sum(abs(vdpr(1:nlayers_f))+eps1))
+                    weight = dp_lr(2,k) / (sum(abs(dp_lr(2,1:nlayers_f))+eps1))
                 vdp_flux(1,k) = vdp_flux(1,k) + weight * vv_dp_flux_deficit(1)
                 vdp_flux(2,k) = vdp_flux(2,k) + weight * vv_dp_flux_deficit(2)
                 vdp_flux(3,k) = vdp_flux(3,k) + weight * vv_dp_flux_deficit(3)
 
-                weight = abs(wdpl(k)) / (sum(abs(wdpl(1:nlayers_f))+eps1))
+                weight = dp_lr(1,k) / (sum(abs(dp_lr(1,1:nlayers_f))+eps1))
                 if ((ww_dp_flux_deficit(1)*nxl + ww_dp_flux_deficit(2)*nyl + ww_dp_flux_deficit(3)*nzl) < 0.0) &
-                    weight = abs(wdpr(k)) / (sum(abs(wdpr(1:nlayers_f))+eps1))
+                    weight = dp_lr(2,k) / (sum(abs(dp_lr(2,1:nlayers_f))+eps1))
                 wdp_flux(1,k) = wdp_flux(1,k) + weight * ww_dp_flux_deficit(1)
                 wdp_flux(2,k) = wdp_flux(2,k) + weight * ww_dp_flux_deficit(2)
                 wdp_flux(3,k) = wdp_flux(3,k) + weight * ww_dp_flux_deficit(3)
