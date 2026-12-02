@@ -62,8 +62,9 @@ contains
       ! (here and in create_rhs_btp / btp_mom_boundary_df and the routines
       ! they call), so the host does not wait after every kernel. Host-side
       ! synchronisation happens only where the host needs device results:
-      ! before the MPI sends (pack_and_send_df_btp), in check_btp_thickness,
-      ! before the (synchronous) viscosity path, and at the end of this routine.
+      ! before the MPI sends (pack_and_send_df_btp), before the (synchronous)
+      ! viscosity path, and at the end of this routine. (check_btp_thickness,
+      ! which also waited, is commented out for now.)
 
       ! Zero-initialise all accumulation buffers on device.
       !$acc kernels async(1) present(btp%one_plus_eta_edge_2_ave, btp%uvb_ave, btp%uvb_ave_df,      &

@@ -85,6 +85,10 @@ module mod_variables
       ! GPU volume kernel (two passes): weighted fluxes and ope*A_m at the nodes
       real, dimension(:,:,:),   allocatable :: colloc_flux_df       ! (3,4,npoin) xi, eta, node term; mass, u, v, w
       real, dimension(:,:),     allocatable :: ope_pp_df            ! (nlayers,npoin) ope * A_m
+      ! GPU volume kernel, set once: split-form pair geometry
+      real, dimension(:,:,:),   allocatable :: colloc_jac_df        ! (3,2,npoin) wJ/(w_x w_y) grad xi, grad eta
+      real, dimension(:,:),     allocatable :: colloc_h_e           ! (nglx,nglx) w_l D_il - w_i D_li
+      real, dimension(:,:),     allocatable :: colloc_h_n           ! (ngly,ngly) same on eta lines
 
       ! Weighted flux/source coefficients of the BTP volume integral at each quad
       ! point, written and read within create_rhs_btp_volume_qdf_qp_gpu.
@@ -214,7 +218,7 @@ contains
             btp%Qv_face_ave_df, btp%Qw_face_ave_df, btp%ope_face_ave_df,                    &
             btp%ope2_face_ave_df, btp%one_plus_eta_edge_2_ave_df, btp%uvb_face_ave_df,      &
             btp%etacor_src_df, btp%bcl_pprime_df, btp%bcl_dalpha, btp%bcl_pprime_face_df,    &
-            btp%colloc_flux_df, btp%ope_pp_df)
+            btp%colloc_flux_df, btp%ope_pp_df, btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n)
       end if
 
       ! 1-D volume arrays
@@ -322,8 +326,11 @@ contains
          ! Work arrays of the GPU volume kernel (one node otherwise)
          if (inp%lgpu_kernels) then
             allocate(btp%colloc_flux_df(3,4,G%npoin), btp%ope_pp_df(inp%nlayers,G%npoin))
+            allocate(btp%colloc_jac_df(3,2,G%npoin), btp%colloc_h_e(b%nglx,b%nglx), &
+                     btp%colloc_h_n(b%ngly,b%ngly))
          else
             allocate(btp%colloc_flux_df(3,4,1), btp%ope_pp_df(1,1))
+            allocate(btp%colloc_jac_df(3,2,1), btp%colloc_h_e(1,1), btp%colloc_h_n(1,1))
          end if
       end if
 

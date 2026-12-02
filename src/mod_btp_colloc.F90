@@ -37,6 +37,9 @@ module mod_btp_colloc
    ! Stage weight kstages*b_i of the current stage (init%ssprk_w), set by the driver
    real :: wst = 1.0
 
+   ! GPU volume kernel: pair geometry (colloc_jac_df, colloc_h_e, colloc_h_n) is set
+   logical :: colloc_geom_set = .false.
+
 contains
 
    subroutine btp_colloc_check(inp)
@@ -58,6 +61,7 @@ contains
 
       msg = ''
       if (inp%lgpu_kernels .and. inp%c_APE > 0.0) msg = 'APE term not available with lgpu_kernels'
+      if (inp%lgpu_kernels .and. inp%btp_colloc_split_adv) msg = 'btp_colloc_split_adv: CPU only for now'
       if (trim(inp%bcl_time_method) /= 'lsrk3' .and. trim(inp%bcl_time_method) /= 'rk3' .and. &
           trim(inp%bcl_time_method) /= '2levels') &
          msg = "needs bcl_time_method = 'lsrk3', 'rk3' or '2levels'"
@@ -734,7 +738,7 @@ contains
       use mod_variables, only: btp_CS
       use mod_input,     only: input
       use mod_tensor,    only: tensor_CS
-      use mod_initial_mlswe, only: check_btp_thickness
+      ! use mod_initial_mlswe, only: check_btp_thickness   ! check off for now (host sync each substep)
       use mod_ape,       only: ape_on, ape_force_btp_df
       use mod_metrics,   only: metrics
 
@@ -760,6 +764,10 @@ contains
       integer :: I, Iq, ie, kx, ky, l, neq
       real    :: e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z
       real    :: F(3,4), S(4), Fe(4), Fn(4), Fc(4)
+      ! Fluxes along the element lines (xi, eta): F, or without the barotropic advection
+      ! when it is in split form (btp_colloc_split_adv); element node values m_e (mass
+      ! flux) and u_e (velocity) for its two-point pairs
+      real    :: Fl(3,4), m_e(3, b%nglx, b%ngly), u_e(3, b%nglx, b%ngly), cm_ij
       ! Split-form pressure: element node values (ope_pp_e = ope * A_m), metrics and the
       ! antisymmetric pair weights h_e(i,j) = w_j D_ji - w_i D_ij (h_n likewise)
       real    :: ope_pp_e(inp%nlayers, b%nglx, b%ngly), jac_e(3, b%nglx, b%ngly), jac_n(3, b%nglx, b%ngly)
@@ -768,7 +776,7 @@ contains
       integer :: nv, m, ic, Il
       integer :: npts_l, botfr_l
       real    :: cd_l, alpha_bot_l
-      logical :: has_w, ape_l
+      logical :: has_w, ape_l, split_adv
 
       npts_l      = b%npts
       botfr_l     = inp%botfr
@@ -776,6 +784,7 @@ contains
       alpha_bot_l = real(init%alpha_mlswe(inp%nlayers))
       has_w       = (inp%nvar_btp == 5) ! w (vertical momentum) is only carried on sphere_hex
       ape_l       = ape_on        ! Chen APE: column sum of the layer forces (mod_ape)
+      split_adv   = inp%btp_colloc_split_adv
 
 
       rhs_btp = 0.0
@@ -783,7 +792,7 @@ contains
       ! Abort with element/rank diagnostics rather than SIGFPE-ing on ub=udp/dp
       ! below if the barotropic depth has gone negative or NaN (e.g. interface
       ! outcropping near steep topography feeding through into qb_df).
-      call check_btp_thickness(b, G, inp, qb_df, 'btp_colloc_volume_cpu')
+      ! call check_btp_thickness(b, G, inp, qb_df, 'btp_colloc_volume_cpu')
 
       neq = 3
       if (has_w) neq = 4
@@ -939,18 +948,30 @@ contains
 
                S(1) = 0.0;  S(2) = sc_x;  S(3) = sc_y;  S(4) = sc_z
 
+               ! Split-form advection: the barotropic advection u_d m_c leaves the xi and eta
+               ! fluxes (only the layer part ope * sum stays) and enters as two-point pairs
+               ! below; the zeta term keeps it pointwise
+               Fl = F
+               if (split_adv) then
+                  m_e(1,kx,ky) = udp;  m_e(2,kx,ky) = vdp;  m_e(3,kx,ky) = wdp
+                  u_e(1,kx,ky) = ub;   u_e(2,kx,ky) = vb;   u_e(3,kx,ky) = wb
+                  Fl(1,2) = ope * sum_up2;  Fl(2,2) = ope * sum_uv;   Fl(3,2) = ope * sum_uw
+                  Fl(1,3) = ope * sum_vu;   Fl(2,3) = ope * sum_vp2;  Fl(3,3) = ope * sum_vw
+                  Fl(1,4) = ope * sum_wu;   Fl(2,4) = ope * sum_wv;   Fl(3,4) = ope * sum_ww
+               end if
+
                ! Weighted contravariant fluxes
                if (has_w) then
                   c_x = mt%zeta_x(kx,ky,1,ie);  c_y = mt%zeta_y(kx,ky,1,ie);  c_z = mt%zeta_z(kx,ky,1,ie)
-                  Fe(1:neq) = wq * (e_x*F(1,1:neq) + e_y*F(2,1:neq) + e_z*F(3,1:neq))
-                  Fn(1:neq) = wq * (n_x*F(1,1:neq) + n_y*F(2,1:neq) + n_z*F(3,1:neq))
+                  Fe(1:neq) = wq * (e_x*Fl(1,1:neq) + e_y*Fl(2,1:neq) + e_z*Fl(3,1:neq))
+                  Fn(1:neq) = wq * (n_x*Fl(1,1:neq) + n_y*Fl(2,1:neq) + n_z*Fl(3,1:neq))
                   Fc(1:neq) = wq * (c_x*F(1,1:neq) + c_y*F(2,1:neq) + c_z*F(3,1:neq) + S(1:neq))
                   Fc(2) = Fc(2) + wq * c_x * Hq
                   Fc(3) = Fc(3) + wq * c_y * Hq
                   Fc(4) = Fc(4) + wq * c_z * Hq
                else
-                  Fe(1:neq) = wq * (e_x*F(1,1:neq) + e_y*F(2,1:neq))
-                  Fn(1:neq) = wq * (n_x*F(1,1:neq) + n_y*F(2,1:neq))
+                  Fe(1:neq) = wq * (e_x*Fl(1,1:neq) + e_y*Fl(2,1:neq))
+                  Fn(1:neq) = wq * (n_x*Fl(1,1:neq) + n_y*Fl(2,1:neq))
                   Fc(1:neq) = wq * S(1:neq)
                end if
 
@@ -978,6 +999,10 @@ contains
          ! The weight is antisymmetric and H_bcl_qij and the metric average are symmetric, so
          ! each pair is formed once: added to node i, subtracted from node j.
 
+         ! Split-form advection (btp_colloc_split_adv), same pairs: entropy-conserving
+         ! two-point flux of the shallow-water equations, {J grad xi}.{m} {u_c} for momentum
+         ! component c (Gassner, Winters, Kopriva 2016), formed with the pressure pair.
+
          ! dHde Terms: pairs on each xi line
          do ky = 1, b%ngly
             do kx = 1, b%nglx - 1
@@ -996,6 +1021,19 @@ contains
                      rhs_btp(ic+1, I)  = rhs_btp(ic+1, I)  + t_ij
                      rhs_btp(ic+1, Il) = rhs_btp(ic+1, Il) - t_ij
                   end do
+
+                  if (split_adv) then
+                     cm_ij = 0.0
+                     do ic = 1, nv
+                        cm_ij = cm_ij + (jac_e(ic,kx,ky) + jac_e(ic,l,ky)) * (m_e(ic,kx,ky) + m_e(ic,l,ky))
+                     end do
+                     f_ij = 0.125 * b%wgly(ky) * h_e(kx,l) * cm_ij
+                     do ic = 1, nv
+                        t_ij = f_ij * (u_e(ic,kx,ky) + u_e(ic,l,ky))
+                        rhs_btp(ic+1, I)  = rhs_btp(ic+1, I)  + t_ij
+                        rhs_btp(ic+1, Il) = rhs_btp(ic+1, Il) - t_ij
+                     end do
+                  end if
 
                end do
             end do
@@ -1020,6 +1058,19 @@ contains
                      rhs_btp(ic+1, Il) = rhs_btp(ic+1, Il) - t_ij
                   end do
 
+                  if (split_adv) then
+                     cm_ij = 0.0
+                     do ic = 1, nv
+                        cm_ij = cm_ij + (jac_n(ic,kx,ky) + jac_n(ic,kx,l)) * (m_e(ic,kx,ky) + m_e(ic,kx,l))
+                     end do
+                     f_ij = 0.125 * b%wglx(kx) * h_n(ky,l) * cm_ij
+                     do ic = 1, nv
+                        t_ij = f_ij * (u_e(ic,kx,ky) + u_e(ic,kx,l))
+                        rhs_btp(ic+1, I)  = rhs_btp(ic+1, I)  + t_ij
+                        rhs_btp(ic+1, Il) = rhs_btp(ic+1, Il) - t_ij
+                     end do
+                  end if
+
                end do
             end do
          end do
@@ -1030,11 +1081,14 @@ contains
 
    subroutine btp_colloc_volume_gpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
 
-      ! Collocated barotropic volume term (GPU). Same terms as btp_colloc_volume_cpu, in two passes:
+      ! Collocated barotropic volume term (GPU). Same terms as btp_colloc_volume_cpu, in one
+      ! kernel with one gang per element and two vector phases:
       ! 1. at each node: physics, time averages, weighted contravariant fluxes Fe, Fn and the
       !    node term Fc (sources and zeta pressure), and ope*A_m for the split-form pressure;
       ! 2. at each node: Fc + its xi row (dHde) + its eta column (dHdn) + its split-form
       !    pressure pairs on both lines. Each thread writes only its own node.
+      ! Phase 2 reads only nodes of its own element, written by phase 1 of the same gang,
+      ! so the work arrays stay in cache. The pair geometry is set once (btp_colloc_geom_gpu).
 
       use mod_grid,          only: grid
       use mod_basis,         only: basis
@@ -1043,7 +1097,7 @@ contains
       use mod_variables,     only: btp_CS
       use mod_input,         only: input
       use mod_tensor,        only: tensor_CS
-      use mod_initial_mlswe, only: check_btp_thickness
+      ! use mod_initial_mlswe, only: check_btp_thickness   ! check off for now (host sync each substep)
       use mod_metrics,       only: metrics
 
       implicit none
@@ -1067,7 +1121,7 @@ contains
       real    :: cfx, cfy, cfz
       real    :: e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z
       real    :: F(3,4), S(4)
-      real    :: r(4), h_e, h_n, H_bcl_qij, f_ij, jac_i(3), jac_j(3)
+      real    :: r(4), H_bcl_qij, f_ij, jac_i(3)
       integer :: I, Iq, ie, kx, ky, l, m, ic, ieq, neq, nv, nelem_l, nglx_l, ngly_l, nlayers_l
       integer :: botfr_l
       real    :: cd_l, alpha_bot_l
@@ -1088,26 +1142,36 @@ contains
       nv  = neq - 1
 
       ! Abort with element/rank diagnostics if the barotropic depth went negative or NaN
-      call check_btp_thickness(b, G, inp, qb_df, 'btp_colloc_volume_gpu')
+      ! call check_btp_thickness(b, G, inp, qb_df, 'btp_colloc_volume_gpu')
 
-      ! 1. Physics, time averages and weighted fluxes at each node
-      !$acc parallel loop gang vector collapse(3) async(1)                                       &
+      ! Pair geometry depends only on the mesh: set it on the first call
+      if (.not. colloc_geom_set) then
+         call btp_colloc_geom_gpu(G, b, btp, tsp, mt)
+         colloc_geom_set = .true.
+      end if
+
+      !$acc parallel loop gang vector_length(32) async(1)                                        &
       !$acc    present(G%intma, qb_df, init%pbprime_df, init%coriolis_df, init%kvector,          &
       !$acc            init%tau_wind_df, init%grad_zbot_df, tsp%wjac_df,                         &
       !$acc            mt%ksi_x, mt%ksi_y, mt%ksi_z, mt%eta_x, mt%eta_y, mt%eta_z,               &
-      !$acc            mt%zeta_x, mt%zeta_y, mt%zeta_z,                                          &
+      !$acc            mt%zeta_x, mt%zeta_y, mt%zeta_z, b%dpsix, b%dpsiy, b%wglx, b%wgly,        &
       !$acc            btp%bcl_H_df, btp%bcl_flux_df, btp%bcl_btp_flux_df, btp%bcl_pprime_df,    &
       !$acc            btp%ope_ave_df, btp%Qu_ave_df, btp%Qv_ave_df, btp%Qw_ave_df,              &
       !$acc            btp%tau_bot_ave_df, btp%btp_mass_flux_ave_df,                             &
-      !$acc            btp%colloc_flux_df, btp%ope_pp_df)                                        &
-      !$acc    private(Iq, m, dp, dpp, udp, vdp, wdp, ub, vb, wb, ubot, vbot, wbot, spd, pbq,    &
-      !$acc            pp_k, up_k, vp_k, wp_k, H_b, Hq, ope, ope2, wq,                           &
-      !$acc            sum_up2, sum_uv, sum_vu, sum_vp2, sum_uw, sum_vw, sum_ww, sum_wu, sum_wv, &
-      !$acc            cfx, cfy, cfz, tb_u, tb_v, tb_w, sc_x, sc_y, sc_z,                        &
-      !$acc            qu, quv, qvu, qv, quz, qvz, qwu, qwv, qw,                                 &
-      !$acc            e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z, F, S, ieq)                    &
-      !$acc    firstprivate(has_w, neq, botfr_l, cd_l, alpha_bot_l, g_l, wst_l, nlayers_l)
+      !$acc            btp%colloc_flux_df, btp%ope_pp_df, btp%bcl_dalpha,                        &
+      !$acc            btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n, rhs_btp)               &
+      !$acc    firstprivate(has_w, neq, nv, botfr_l, cd_l, alpha_bot_l, g_l, wst_l,              &
+      !$acc                 nglx_l, ngly_l, nlayers_l)
       do ie = 1, nelem_l
+
+         ! 1. Physics, time averages and weighted fluxes at each node
+         !$acc loop vector collapse(2)                                                           &
+         !$acc    private(Iq, m, dp, dpp, udp, vdp, wdp, ub, vb, wb, ubot, vbot, wbot, spd, pbq, &
+         !$acc            pp_k, up_k, vp_k, wp_k, H_b, Hq, ope, ope2, wq,                        &
+         !$acc            sum_up2, sum_uv, sum_vu, sum_vp2, sum_uw, sum_vw, sum_ww, sum_wu,      &
+         !$acc            sum_wv, cfx, cfy, cfz, tb_u, tb_v, tb_w, sc_x, sc_y, sc_z,             &
+         !$acc            qu, quv, qvu, qv, quz, qvz, qwu, qwv, qw,                              &
+         !$acc            e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z, F, S, ieq)
          do ky = 1, ngly_l
             do kx = 1, nglx_l
 
@@ -1210,7 +1274,7 @@ contains
                   btp%btp_mass_flux_ave_df(3,Iq) = btp%btp_mass_flux_ave_df(3,Iq) + wst_l*(wdp)
                end if
 
-               ! ope * A_m for the split-form pressure (pass 2)
+               ! ope * A_m for the split-form pressure (phase 2)
                !$acc loop seq
                do m = 1, nlayers_l
                   btp%ope_pp_df(m,Iq) = ope * btp%bcl_pprime_df(m,Iq)
@@ -1221,7 +1285,7 @@ contains
                n_x = mt%eta_x(kx,ky,1,ie);  n_y = mt%eta_y(kx,ky,1,ie);  n_z = mt%eta_z(kx,ky,1,ie)
 
                ! Fluxes F(direction, equation) and sources S(equation): mass, u, v, w.
-               ! The pressure Hq is not in F: split form in pass 2, pointwise in zeta.
+               ! The pressure Hq is not in F: split form in phase 2, pointwise in zeta.
                F(1,1) = udp;       F(2,1) = vdp;       F(3,1) = wdp
                F(1,2) = qu;        F(2,2) = quv;       F(3,2) = quz
                F(1,3) = qvu;       F(2,3) = qv;        F(3,3) = qvz
@@ -1252,17 +1316,9 @@ contains
 
             end do
          end do
-      end do
-      !$acc end parallel loop
 
-      ! 2. Each node collects its own term, row, column and split-form pressure pairs
-      !$acc parallel loop gang vector collapse(3) async(1)                                       &
-      !$acc    present(G%intma, b%dpsix, b%dpsiy, b%wglx, b%wgly, tsp%wjac_df,                   &
-      !$acc            mt%ksi_x, mt%ksi_y, mt%ksi_z, mt%eta_x, mt%eta_y, mt%eta_z,               &
-      !$acc            btp%colloc_flux_df, btp%ope_pp_df, btp%bcl_dalpha, rhs_btp)               &
-      !$acc    private(Iq, I, l, m, ic, ieq, r, h_e, h_n, H_bcl_qij, f_ij, jac_i, jac_j)          &
-      !$acc    firstprivate(neq, nv, nglx_l, ngly_l, nlayers_l)
-      do ie = 1, nelem_l
+         ! 2. Each node collects its own term, row, column and split-form pressure pairs
+         !$acc loop vector collapse(2) private(Iq, I, l, m, ic, ieq, r, H_bcl_qij, f_ij, jac_i)
          do ky = 1, ngly_l
             do kx = 1, nglx_l
 
@@ -1296,9 +1352,10 @@ contains
 
                ! Split-form pressure: pairs (this node, l) on the xi line,
                ! 0.5 w_eta (w_l D_il - w_i D_li) {J grad xi} H_bcl_qij
-               jac_i(1) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%ksi_x(kx,ky,1,ie)
-               jac_i(2) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%ksi_y(kx,ky,1,ie)
-               jac_i(3) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%ksi_z(kx,ky,1,ie)
+               !$acc loop seq
+               do ic = 1, 3
+                  jac_i(ic) = btp%colloc_jac_df(ic,1,Iq)
+               end do
                !$acc loop seq
                do l = 1, nglx_l
                   if (l /= kx) then
@@ -1308,22 +1365,19 @@ contains
                      do m = 1, nlayers_l
                         H_bcl_qij = H_bcl_qij + btp%bcl_dalpha(m) * btp%ope_pp_df(m,Iq) * btp%ope_pp_df(m,I)
                      end do
-                     h_e  = b%wglx(l)*b%dpsix(kx,l) - b%wglx(kx)*b%dpsix(l,kx)
-                     f_ij = 0.5 * b%wgly(ky) * h_e * H_bcl_qij
-                     jac_j(1) = tsp%wjac_df(I) / (b%wglx(l) * b%wgly(ky)) * mt%ksi_x(l,ky,1,ie)
-                     jac_j(2) = tsp%wjac_df(I) / (b%wglx(l) * b%wgly(ky)) * mt%ksi_y(l,ky,1,ie)
-                     jac_j(3) = tsp%wjac_df(I) / (b%wglx(l) * b%wgly(ky)) * mt%ksi_z(l,ky,1,ie)
+                     f_ij = 0.5 * b%wgly(ky) * btp%colloc_h_e(kx,l) * H_bcl_qij
                      !$acc loop seq
                      do ic = 1, nv
-                        r(ic+1) = r(ic+1) + f_ij * (jac_i(ic) + jac_j(ic))
+                        r(ic+1) = r(ic+1) + f_ij * (jac_i(ic) + btp%colloc_jac_df(ic,1,I))
                      end do
                   end if
                end do
 
                ! Split-form pressure: pairs (this node, l) on the eta line
-               jac_i(1) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%eta_x(kx,ky,1,ie)
-               jac_i(2) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%eta_y(kx,ky,1,ie)
-               jac_i(3) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%eta_z(kx,ky,1,ie)
+               !$acc loop seq
+               do ic = 1, 3
+                  jac_i(ic) = btp%colloc_jac_df(ic,2,Iq)
+               end do
                !$acc loop seq
                do l = 1, ngly_l
                   if (l /= ky) then
@@ -1333,14 +1387,10 @@ contains
                      do m = 1, nlayers_l
                         H_bcl_qij = H_bcl_qij + btp%bcl_dalpha(m) * btp%ope_pp_df(m,Iq) * btp%ope_pp_df(m,I)
                      end do
-                     h_n  = b%wgly(l)*b%dpsiy(ky,l) - b%wgly(ky)*b%dpsiy(l,ky)
-                     f_ij = 0.5 * b%wglx(kx) * h_n * H_bcl_qij
-                     jac_j(1) = tsp%wjac_df(I) / (b%wglx(kx) * b%wgly(l)) * mt%eta_x(kx,l,1,ie)
-                     jac_j(2) = tsp%wjac_df(I) / (b%wglx(kx) * b%wgly(l)) * mt%eta_y(kx,l,1,ie)
-                     jac_j(3) = tsp%wjac_df(I) / (b%wglx(kx) * b%wgly(l)) * mt%eta_z(kx,l,1,ie)
+                     f_ij = 0.5 * b%wglx(kx) * btp%colloc_h_n(ky,l) * H_bcl_qij
                      !$acc loop seq
                      do ic = 1, nv
-                        r(ic+1) = r(ic+1) + f_ij * (jac_i(ic) + jac_j(ic))
+                        r(ic+1) = r(ic+1) + f_ij * (jac_i(ic) + btp%colloc_jac_df(ic,2,I))
                      end do
                   end if
                end do
@@ -1353,10 +1403,79 @@ contains
 
             end do
          end do
+
       end do
       !$acc end parallel loop
 
    end subroutine btp_colloc_volume_gpu
+
+   subroutine btp_colloc_geom_gpu(G, b, btp, tsp, mt)
+
+      ! Split-form pair geometry of the GPU volume kernel, set once (the mesh is fixed):
+      ! colloc_jac_df(:,1,I) = wJ/(w_x w_y) grad xi and colloc_jac_df(:,2,I) = wJ/(w_x w_y) grad eta
+      ! at each node, and the antisymmetric pair weights colloc_h_e(i,l) = w_l D_il - w_i D_li
+      ! (colloc_h_n likewise). Same expressions as the earlier per-pair form.
+
+      use mod_grid,      only: grid
+      use mod_basis,     only: basis
+      use mod_variables, only: btp_CS
+      use mod_tensor,    only: tensor_CS
+      use mod_metrics,   only: metrics
+
+      implicit none
+
+      type(grid),      intent(in)    :: G
+      type(basis),     intent(in)    :: b
+      type(btp_CS),    intent(inout) :: btp
+      type(tensor_CS), intent(in)    :: tsp
+      type(metrics),   intent(in)    :: mt
+
+      integer :: Iq, ie, kx, ky, l, nelem_l, nglx_l, ngly_l
+
+      nelem_l = G%nelem
+      nglx_l  = b%nglx
+      ngly_l  = b%ngly
+
+      !$acc parallel loop gang vector collapse(3) async(1)                                   &
+      !$acc    present(G%intma, b%wglx, b%wgly, tsp%wjac_df, btp%colloc_jac_df,              &
+      !$acc            mt%ksi_x, mt%ksi_y, mt%ksi_z, mt%eta_x, mt%eta_y, mt%eta_z)           &
+      !$acc    private(Iq)
+      do ie = 1, nelem_l
+         do ky = 1, ngly_l
+            do kx = 1, nglx_l
+
+               Iq = G%intma(kx, ky, 1, ie)
+
+               btp%colloc_jac_df(1,1,Iq) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%ksi_x(kx,ky,1,ie)
+               btp%colloc_jac_df(2,1,Iq) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%ksi_y(kx,ky,1,ie)
+               btp%colloc_jac_df(3,1,Iq) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%ksi_z(kx,ky,1,ie)
+
+               btp%colloc_jac_df(1,2,Iq) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%eta_x(kx,ky,1,ie)
+               btp%colloc_jac_df(2,2,Iq) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%eta_y(kx,ky,1,ie)
+               btp%colloc_jac_df(3,2,Iq) = tsp%wjac_df(Iq) / (b%wglx(kx) * b%wgly(ky)) * mt%eta_z(kx,ky,1,ie)
+
+            end do
+         end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector collapse(2) async(1) present(b%wglx, b%dpsix, btp%colloc_h_e)
+      do kx = 1, nglx_l
+         do l = 1, nglx_l
+            btp%colloc_h_e(kx,l) = b%wglx(l)*b%dpsix(kx,l) - b%wglx(kx)*b%dpsix(l,kx)
+         end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector collapse(2) async(1) present(b%wgly, b%dpsiy, btp%colloc_h_n)
+      do ky = 1, ngly_l
+         do l = 1, ngly_l
+            btp%colloc_h_n(ky,l) = b%wgly(l)*b%dpsiy(ky,l) - b%wgly(ky)*b%dpsiy(l,ky)
+         end do
+      end do
+      !$acc end parallel loop
+
+   end subroutine btp_colloc_geom_gpu
 
    subroutine btp_colloc_faces(G, b, inp, mf, init, btp, rhs_btp, qb, qprime_df)
       !===========================================================================

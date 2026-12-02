@@ -172,7 +172,8 @@ contains
          !$acc                   btp%ope_face_ave_df, btp%ope2_face_ave_df,                   &
          !$acc                   btp%one_plus_eta_edge_2_ave_df, btp%uvb_face_ave_df,         &
          !$acc                   btp%bcl_pprime_df, btp%bcl_dalpha,                           &
-         !$acc                   btp%colloc_flux_df, btp%ope_pp_df)
+         !$acc                   btp%colloc_flux_df, btp%ope_pp_df,                            &
+         !$acc                   btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n)
          !$acc enter data copyin(btp%etacor_src_df, btp%bcl_pprime_face_df)
       end if
 

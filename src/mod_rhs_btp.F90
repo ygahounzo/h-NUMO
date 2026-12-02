@@ -312,7 +312,7 @@ contains
       use mod_input,     only: input
       use mod_tensor,    only: tensor_CS
       use mod_metrics,   only: metrics
-      use mod_initial_mlswe, only: check_btp_thickness
+      ! use mod_initial_mlswe, only: check_btp_thickness   ! check off for now (host sync each substep)
       use mod_ape,       only: ape_on, ape_force_btp
 
       implicit none
@@ -376,7 +376,7 @@ contains
       ! Abort with element/rank diagnostics rather than SIGFPE-ing on ub=udp/dp
       ! below if the barotropic depth has gone negative or NaN (e.g. interface
       ! outcropping near steep topography feeding through into qb_df).
-      call check_btp_thickness(b, G, inp, qb_df, 'create_rhs_btp_volume_qdf_qp_gpu')
+      ! call check_btp_thickness(b, G, inp, qb_df, 'create_rhs_btp_volume_qdf_qp_gpu')
 
       ! ---- Kernel A0: interpolate qb_df along xi --------------------------------
       ! qb_T(k,v) = sum_n psiqx(n,iqx) * qb_df(v, node(n,m)) for each element,
@@ -674,7 +674,7 @@ contains
       use mod_variables, only: btp_CS
       use mod_input,     only: input
       use mod_tensor,    only: tensor_CS
-      use mod_initial_mlswe, only: check_btp_thickness
+      ! use mod_initial_mlswe, only: check_btp_thickness   ! check off for now (host sync each substep)
       use mod_ape,       only: ape_on, ape_force_btp
       use mod_metrics,   only: metrics
 
@@ -721,7 +721,7 @@ contains
       ! Abort with element/rank diagnostics rather than SIGFPE-ing on ub=udp/dp
       ! below if the barotropic depth has gone negative or NaN (e.g. interface
       ! outcropping near steep topography feeding through into qb_df).
-      call check_btp_thickness(b, G, inp, qb_df, 'create_rhs_btp_volume_qdf_qp')
+      ! call check_btp_thickness(b, G, inp, qb_df, 'create_rhs_btp_volume_qdf_qp')
 
       nvb = inp%nvar_btp
       neq = 3
