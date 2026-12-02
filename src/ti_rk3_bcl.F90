@@ -55,23 +55,20 @@ subroutine ti_rk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, q_
   real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(inout) :: q_df
 
   integer :: k, ik, I
-  real :: dtt, a1, a2, beta_ik
-  real :: rl, rm, rn, omg, Px, Py, Pz, d_inv
-  real :: a, bb, tempu, tempv
+  real :: dtt, a1, a2
   logical :: has_w
 
-  has_w = (inp%nvar_bcl == 4) ! w (vertical momentum) is only carried on sphere_hex
+  has_w = (inp%nvar_bcl == 4) ! sphere: w carried
 
-  ! Save stage-0 qb_df on GPU for the ES branch reset each stage.
+  ! Stage-0 qb_df
   !$acc kernels present(bcl%qbp_df, qb_df)
   bcl%qbp_df = qb_df
   !$acc end kernels
 
-  ! Collocated BTP with eta_cor (MOM6 bt_mass_source): mismatch sum_k dp_k - p_b at the
-  ! start of the step becomes a constant BTP mass source over this step's sub-cycles.
+  ! Collocated BTP: eta_cor mass source for this step
   if (inp%btp_collocation) call btp_colloc_set_etacor(G, inp, mt, btp, q_df, qb_df)
 
-  ! Initialise stage arrays on device.
+  ! Stage-0 layer state
   !$acc kernels present(bcl%q0_df, bcl%q1_df, q_df)
   bcl%q0_df = q_df
   bcl%q1_df = q_df
@@ -79,48 +76,38 @@ subroutine ti_rk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, q_
 
   do ik = 1, inp%kstages_bcl
 
-    ! Read SSPRK coefficients on CPU; they become firstprivate scalars in kernels.
+    ! SSPRK coefficients
     dtt = inp%dt * init%ssprk_beta_bcl(ik)
     a1  = init%ssprk_a_bcl(ik,1)
     a2  = init%ssprk_a_bcl(ik,2)
 
-    ! GPU: compute baroclinic primed variables from the current stage state.
-    ! Writes bcl%qprime_df on device — no host upload needed before create_rhs_bcl.
+    ! Baroclinic primed variables
     call extract_qprime_df_face(G, inp, b, mt, tsp, init, bcl, bcl%qprime_df, bcl%q1_df, qb_df)
 
-    ! GPU: compute bcl/btp coefficient arrays (dpp_graduv, dpprime_visc, etc.).
-    ! Not needed with the collocated BTP (btp_colloc_begin builds its nodal
-    ! coefficients), except for the viscosity, which still uses them.
+    ! Layer coefficients (collocated BTP: only for the viscosity)
     if (.not. inp%btp_collocation .or. inp%method_visc > 0) &
       call btp_bcl_coeffs_qdf(G, inp, b, tsp, bcl, btp, bcl%qprime_df, init%alpha_mlswe, init%pbprime_df)
-    ! Chen APE force (c_APE > 0) from the stage state, shared by the BTP subcycle and the BCL rhs.
+    ! Chen APE force (c_APE > 0)
     call ape_stage(G, b, inp, mf, par, ref, tsp, init%alpha_mlswe, init%zbot_df, bcl%q1_df)
 
     if (ik == 1 .and. inp%rk_bcl_FS) then
-      ! FS: BTP at stage 1 only, full N_btp.
-      ! ti_barotropic_ssprk_mlswe uploads qb_df internally before use.
+      ! FS: BTP at stage 1 only
       call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, &
                                       qb_df, bcl%qprime_df, inp%dt_btp)
 
     elseif (.not. inp%rk_bcl_FS) then
-      ! ES: restore qb_df to the stage-0 value on GPU, then re-integrate the
-      ! barotropic system over the FULL dt (not just this stage's fractional
-      ! dtt) using this stage's qprime_df. N_btp/dt_btp are already exact by
-      ! construction (mod_initial.F90 sets dt_btp = dt/N_btp).
+      ! ES: BTP over the full dt from stage-0 qb_df
       !$acc kernels present(qb_df, bcl%qbp_df)
       qb_df      = bcl%qbp_df
       !$acc end kernels
       call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, &
                                       qb_df, bcl%qprime_df, inp%dt_btp)
     endif
-    ! After ti_barotropic_ssprk_mlswe: qb_df device copy is current.
 
-    ! GPU: build baroclinic RHS; rhs_bcl stays on device.
+    ! Baroclinic RHS
     call create_rhs_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, bcl%rhs_bcl, bcl%qprime_df, bcl%q1_df)
 
-    ! GPU SSPRK combination: q_df = a1*q0 + a2*q1 + dt*rhs.
-    ! One thread per (layer, node): a k-outer "kernels" region would put
-    ! one gang per layer (nlayers blocks for the whole update).
+    ! SSPRK update q = a1*q0 + a2*q1 + dt*rhs
     !$acc parallel loop gang vector collapse(2) present(q_df, bcl%q0_df, bcl%q1_df, bcl%rhs_bcl) &
     !$acc    firstprivate(a1, a2, dtt, has_w)
     do k = 1, inp%nlayers
@@ -133,71 +120,16 @@ subroutine ti_rk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, q_
     end do
     !$acc end parallel loop
 
-    ! Semi-implicit Coriolis rotation (GPU): flat always; sphere only when
-    ! implicit_coriolis_sph, else Coriolis is explicit in the volume RHS. Same
-    ! formulas as ti_lsrk3_bcl.F90, using this stage's fractional dt
-    ! (init%ssprk_beta_bcl(ik), playing the same role lsrk3_beta(ik) plays
-    ! there — extracted to a plain scalar since ssprk_beta_bcl itself isn't
-    ! in the enter_data set, unlike fdt2_bcl/a_bcl/b_bcl/kvector) and
-    ! bcl%q0_df (fixed for the whole stage loop, set once above, present on
-    ! device) as the cross-term source.
-    beta_ik = init%ssprk_beta_bcl(ik)
-    if (has_w .and. .not. inp%implicit_coriolis_sph) then
-      ! Sphere with explicit Coriolis: already in the volume RHS
-      ! (create_rhs_dynamics_volume_bcl_sphere) -- no rotation.
-    elseif (has_w) then
-      ! 3D spherical rotation.
-      !$acc parallel loop gang collapse(2) &
-      !$acc    present(init%kvector, init%fdt2_bcl, q_df, bcl%q0_df) &
-      !$acc    private(rl, rm, rn, omg, Px, Py, Pz, d_inv) &
-      !$acc    firstprivate(beta_ik)
-      do k = 1, inp%nlayers
-        do I = 1, G%npoin
-          rl    = init%kvector(1,I)
-          rm    = init%kvector(2,I)
-          rn    = init%kvector(3,I)
-          omg   = init%fdt2_bcl(I) * beta_ik
-          Px    = q_df(2,I,k) + omg*(rn*bcl%q0_df(3,I,k) - rm*bcl%q0_df(4,I,k))
-          Py    = q_df(3,I,k) + omg*(rl*bcl%q0_df(4,I,k) - rn*bcl%q0_df(2,I,k))
-          Pz    = q_df(4,I,k) + omg*(rm*bcl%q0_df(2,I,k) - rl*bcl%q0_df(3,I,k))
-          d_inv = 1.0 / (1.0 + omg**2)
-          q_df(2,I,k) = (Px - omg*(rm*Pz - rn*Py)) * d_inv
-          q_df(3,I,k) = (Py - omg*(rn*Px - rl*Pz)) * d_inv
-          q_df(4,I,k) = (Pz - omg*(rl*Py - rm*Px)) * d_inv
-        end do
-      end do
-      !$acc end parallel loop
-    else
-      ! 2D Cartesian beta-plane rotation — has_w=(0,0,1) specialization of
-      ! the 3D formula above.
-      !$acc parallel loop gang collapse(2) &
-      !$acc    present(init%fdt2_bcl, q_df, bcl%q0_df) &
-      !$acc    private(omg, a, bb, tempu, tempv) &
-      !$acc    firstprivate(beta_ik)
-      do k = 1, inp%nlayers
-        do I = 1, G%npoin
-          omg   = init%fdt2_bcl(I) * beta_ik
-          a     = 1.0 / (1.0 + omg**2)
-          bb    = omg / (1.0 + omg**2)
-          tempu = q_df(2,I,k) + omg*bcl%q0_df(3,I,k)
-          tempv = q_df(3,I,k) - omg*bcl%q0_df(2,I,k)
-          q_df(2,I,k) =  a*tempu + bb*tempv
-          q_df(3,I,k) = -bb*tempu + a*tempv
-        end do
-      end do
-      !$acc end parallel loop
-    end if
-
-    ! GPU: wall BC — gang over faces, atomic updates for corner nodes.
+    ! Wall boundary condition
     call layer_mom_boundary_df(G, inp, b, mf, init, q_df)
 
-    ! Floor thickness before extract_velocity to prevent division by ~1e-20.
+    ! Floor thickness before extract_velocity
     call poslimiter(b, G, inp, mt, q_df, init%alpha_mlswe)
 
-    ! GPU: extract baroclinic velocity (removes barotropic component).
+    ! Baroclinic velocity
     call extract_velocity(G, inp, b, mt, tsp, init, bcl, bcl%uv_df, q_df, qb_df)
 
-    ! GPU: reconstruct momentum from corrected velocity.
+    ! Momentum from the corrected velocity
     !$acc parallel loop gang vector collapse(2) present(q_df, bcl%uv_df) firstprivate(has_w)
     do k = 1, inp%nlayers
       do I = 1, G%npoin
@@ -208,24 +140,22 @@ subroutine ti_rk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, q_
     end do
     !$acc end parallel loop
 
-    ! GPU: Zhang-Shu positivity limiter (element-local, no cross-element races).
+    ! Zhang-Shu positivity limiter
     call poslimiter(b, G, inp, mt, q_df, init%alpha_mlswe)
 
     call check_layer_thickness(b, G, inp, q_df, 'ti_rk3_bcl', ik)
 
-    ! GPU: save stage result for next stage.
+    ! Save the stage result
     !$acc kernels present(bcl%q1_df, q_df)
     bcl%q1_df = q_df
     !$acc end kernels
 
   end do
 
-  ! Diagnostic: layer/column mismatch |p_b - sum_k dp_k| / p_b.
+  ! btp_colloc_diag
   if (inp%btp_colloc_diag) call btp_colloc_measure(G, inp, q_df, qb_df)
 
-  ! Inter-layer (ad_mlswe) vertical viscosity, applied implicitly once per
-  ! full step rather than embedded in the RHS above.
-  ! No-op internally when inp%ad_mlswe<=0.
+  ! Implicit inter-layer viscosity (ad_mlswe > 0), once per step
   call bcl_apply_implicit_vertical_viscosity(G, inp, b, mf, init, tsp, mt, bcl, q_df, qb_df)
 
 end subroutine ti_rk3_bcl

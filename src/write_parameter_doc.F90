@@ -71,7 +71,6 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,a,t55,a)')      'BCL_TIME_METHOD = "',trim(inp%bcl_time_method)//'"', '! baroclinic time integration method'
    write(fu,'(a,l1,t55,a)')     'LRADIAL_SPHERE_NORMAL = ', inp%lradial_sphere_normal, '! sphere: metric/normal zeta = exact radial direction'
    write(fu,'(a,l1,t55,a)')     'BTP_COLLOCATION = ', inp%btp_collocation, '! barotropic RHS at the GLL nodes (CPU prototype)'
-   write(fu,'(a,l1,t55,a)')     'BTP_COLLOC_SPLIT_ADV = ', inp%btp_colloc_split_adv, '! collocated BTP: advection in split form'
    write(fu,'(a,i0,t55,a)')     'KSTAGES_BTP = ',     inp%kstages,        '! barotropic RK stages'
    write(fu,'(a,i0,t55,a)')     'KSTAGES_BCL = ',     inp%kstages_bcl,    '! baroclinic RK stages'
    write(fu,'(a,l1,t55,a)')     'RK_BCL_FS = ',            inp%rk_bcl_FS,            '! baroclinic free-surface coupling flag'
@@ -95,7 +94,7 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,i0,t55,a)')     'METHOD_VISC = ',     inp%method_visc,    '! LDG viscosity (0=off, 1=LDG)'
    write(fu,'(a,es14.6,t55,a)') 'VISC_MLSWE = ',      inp%visc_mlswe,     '! [m2 s-1] explicit LDG viscosity coefficient'
    write(fu,'(a,es14.6,t55,a)') 'C_SMAG = ',          inp%C_smag,         '! [-] Smagorinsky constant (0=off)'
-   write(fu,'(a,l1,t55,a)')     'IMPLICIT_CORIOLIS_SPH = ', inp%implicit_coriolis_sph, '! sphere Coriolis: T=semi-implicit nodal rotation, F=explicit in volume RHS'
+   write(fu,'(a,l1,t55,a)')     'EXPLICIT_CORIOLIS = ', inp%explicit_coriolis, '! derived: T=explicit in volume RHS (rk3/lsrk3), F=nodal rotation (2levels)'
    if (inp%rho_layers(1) > 0.0) then
       write(fu,'(a,*(f0.6,1x))') 'RHO_LAYERS = ', inp%rho_layers
    else

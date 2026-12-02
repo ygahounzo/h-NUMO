@@ -43,10 +43,7 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    type(tensor_CS),        intent(in)    :: tsp
    type(metrics),          intent(in)    :: mt
 
-   ! Sphere-aware: (nvar_bcl==4), q_df(2:4,...) holds
-   ! 3D Cartesian tangent-plane momentum (Px,Py,Pz); component 4 ("w" in name
-   ! only).
-   real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(inout) :: q_df
+   real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(inout) :: q_df   ! sphere: q_df(2:4) = (Px, Py, Pz)
    real, dimension(inp%nvar_btp, G%npoin),              intent(inout) :: qb_df
 
    real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers) :: qprime_df_n, qprime_df_pred, q_df_pred
@@ -59,21 +56,18 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    real :: rl, rm, rn, omg, Px, Py, Pz, d_inv
    real :: tempu_s, tempv_s
 
-   has_w = (inp%nvar_bcl == 4) ! w (vertical momentum) is only carried on sphere_hex
+   has_w = (inp%nvar_bcl == 4) ! sphere: w carried
 
    !$acc data create(qprime_df_n, qprime_df_pred, q_df_pred, q_df_temp, rhs_dp, dp_norm_inv)
 
-   ! ==================== Prediction step =================================
-   ! Forward Euler predictor: advance all baroclinic variables by dt using
-   ! the RHS evaluated at t=n.
+   ! Predictor: forward Euler over dt
 
    ! qb_df at t=n
    !$acc kernels present(bcl%qbp_df, qb_df)
    bcl%qbp_df = qb_df
    !$acc end kernels
 
-   ! Collocated BTP with eta_cor: mismatch sum_k dp_k - p_b at the start of the step
-   ! becomes a constant BTP mass source for the predictor and corrector sub-cycles.
+   ! Collocated BTP: eta_cor mass source for this step
    if (inp%btp_collocation) call btp_colloc_set_etacor(G, inp, mt, btp, q_df, qb_df)
 
    call extract_qprime_df_face(G, inp, b, mt, tsp, init, bcl, bcl%qprime_df, q_df, bcl%qbp_df)
@@ -82,10 +76,10 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    qprime_df_n = bcl%qprime_df
    !$acc end kernels
 
-   ! Not needed with the collocated BTP, except for the viscosity
+   ! Layer coefficients (collocated BTP: only for the viscosity)
    if (.not. inp%btp_collocation .or. inp%method_visc > 0) &
       call btp_bcl_coeffs_qdf(G, inp, b, tsp, bcl, btp, bcl%qprime_df, init%alpha_mlswe, init%pbprime_df)
-   ! Chen APE force (c_APE > 0): predictor from q^n, corrector from the predicted state.
+   ! Chen APE force (c_APE > 0)
    call ape_stage(G, b, inp, mf, par, ref, tsp, init%alpha_mlswe, init%zbot_df, q_df)
 
    call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, qb_df, bcl%qprime_df, inp%dt_btp)
@@ -97,7 +91,7 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
 
    ! Semi-implicit Coriolis rotation (predictor stage)
    if (.not. has_w) then
-      ! Cartesian 2D beta-plane rotation.
+      ! Cartesian beta plane
       !$acc parallel loop gang collapse(2) &
       !$acc    present(init%fdt2_bcl, init%a_bcl, init%b_bcl, q_df_pred, q_df) &
       !$acc    private(tempu_s, tempv_s)
@@ -110,9 +104,8 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
          end do
       end do
       !$acc end parallel loop
-   elseif (inp%implicit_coriolis_sph) then
-      ! Spherical 3D rotation, (I + omega*K_r)^-1 where K_r is the
-      ! cross-product matrix for the local radial unit vector init%kvector.
+   else
+      ! Sphere: (I + omega K_r)^-1, K_r the cross product with kvector
       !$acc parallel loop gang collapse(2) &
       !$acc    present(init%kvector, init%fdt2_bcl, q_df_pred, q_df) &
       !$acc    private(rl, rm, rn, omg, Px, Py, Pz, d_inv)
@@ -136,10 +129,10 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
 
    call layer_mom_boundary_df(G, inp, b, mf, init, q_df_pred)
 
-   ! Floor thickness before extract_velocity to prevent division by ~1e-20.
+   ! Floor thickness before extract_velocity
    call poslimiter(b, G, inp, mt, q_df_pred, init%alpha_mlswe)
 
-   ! Enforce barotropic-baroclinic velocity consistency on the predicted state.
+   ! Barotropic-baroclinic velocity consistency
    call extract_velocity(G, inp, b, mt, tsp, init, bcl, bcl%uv_df, q_df_pred, qb_df)
    !$acc kernels present(q_df_pred, bcl%uv_df)
    q_df_pred(2,:,:) = bcl%uv_df(1,:,:) * q_df_pred(1,:,:)
@@ -147,31 +140,27 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    if (has_w) q_df_pred(4,:,:) = bcl%uv_df(3,:,:) * q_df_pred(1,:,:)
    !$acc end kernels
 
-   ! ==================== Correction step =================================
-   ! Re-integrate the barotropic from t=n using the
-   ! average of the t=n and predicted qprime, then update
-   ! continuity and momentum separately.
+   ! Corrector: BTP again from t=n with the averaged qprime, then continuity and momentum
 
-   ! Prime the predicted layer state against the matching predicted BTP
-   ! state BEFORE restoring the old BTP state for corrector reintegration.
+   ! Primed predicted state, before restoring the old BTP state
    call extract_qprime_df_face(G, inp, b, mt, tsp, init, bcl, qprime_df_pred, q_df_pred, qb_df)
 
    !$acc kernels present(qb_df, bcl%qbp_df)
    qb_df = bcl%qbp_df
    !$acc end kernels
 
-   ! Centre-in-time average of the baroclinic layer-thickness forcing.
+   ! Time-centred layer forcing
    !$acc kernels present(bcl%qprime_df, qprime_df_pred)
    bcl%qprime_df = 0.5*(qprime_df_pred + bcl%qprime_df)
    !$acc end kernels
 
-   ! Not needed with the collocated BTP, except for the viscosity
+   ! Layer coefficients (collocated BTP: only for the viscosity)
    if (.not. inp%btp_collocation .or. inp%method_visc > 0) &
       call btp_bcl_coeffs_qdf(G, inp, b, tsp, bcl, btp, bcl%qprime_df, init%alpha_mlswe, init%pbprime_df)
    call ape_stage(G, b, inp, mf, par, ref, tsp, init%alpha_mlswe, init%zbot_df, q_df_pred)
    call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, qb_df, bcl%qprime_df, inp%dt_btp)
 
-   ! Layer continuity equation
+   ! Layer continuity
    call layer_mass_rhs(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, rhs_dp, bcl%qprime_df)
 
    ! Update layer thickness
@@ -179,9 +168,7 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    q_df(1,:,:) = q_df(1,:,:) + inp%dt*rhs_dp
    !$acc end kernels
 
-   ! Limit corrected thickness BEFORE it enters pressure reconstruction/checks.
-   ! q_df momentum still belongs to t=n; preserve it for the momentum and
-   ! Coriolis corrector by using a scratch state and copying back only dp.
+   ! Limit the corrected thickness (scratch state; momentum stays at t=n)
    !$acc kernels present(q_df_temp,q_df)
    q_df_temp=q_df
    !$acc end kernels
@@ -191,11 +178,9 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    !$acc end kernels
    call check_layer_thickness(b, G, inp, q_df, 'ti_2levels_bcl', 0)
 
-   ! Diagnostic: layer/column mismatch |p_b - sum_k dp_k| / p_b.
+   ! btp_colloc_diag
    if (inp%btp_colloc_diag) call btp_colloc_measure(G, inp, q_df, qb_df)
 
-   ! One thread per node (sequential over layers): a k-outer "kernels"
-   ! region would put one gang per layer.
    !$acc parallel loop gang vector                                          &
    !$acc    present(dp_norm_inv, init%pbprime_df, q_df, bcl%qprime_df, qprime_df_n) &
    !$acc    private(k, dsum)
@@ -208,29 +193,23 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
       dp_norm_inv(I) = init%pbprime_df(I) / dsum
       !$acc loop seq
       do k = 1, inp%nlayers
-         ! Average of dp' for the pressure gradient in the momentum RHS.
+         ! Averaged dp' for the pressure gradient
          bcl%qprime_df(1,I,k) = 0.5*(q_df(1,I,k) * dp_norm_inv(I) + qprime_df_n(1,I,k))
       end do
    end do
    !$acc end parallel loop
 
-   ! Layer momentum equation.
-   ! Reuses create_rhs_bcl. Row 1
-   ! (mass) of the result is discarded here — the dp update already happened via
-   ! layer_mass_rhs above.
+   ! Layer momentum (create_rhs_bcl; mass row unused)
    call create_rhs_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, bcl%rhs_bcl, bcl%qprime_df, q_df)
 
-   ! Explicit momentum update, kept in q_df_temp (not written into q_df yet):
-   ! q_df(2,3,(4),:,:) still holds its time-n value and is needed below as the
-   ! Coriolis rotation's cross-term source.
+   ! Explicit momentum update into q_df_temp (q_df still at t=n for the rotation)
    !$acc kernels present(q_df_temp, q_df, bcl%rhs_bcl)
    q_df_temp(2,:,:) = q_df(2,:,:) + inp%dt*bcl%rhs_bcl(2,:,:)
    q_df_temp(3,:,:) = q_df(3,:,:) + inp%dt*bcl%rhs_bcl(3,:,:)
    if (has_w) q_df_temp(4,:,:) = q_df(4,:,:) + inp%dt*bcl%rhs_bcl(4,:,:)
    !$acc end kernels
 
-   ! Semi-implicit Coriolis rotation (corrector stage) — same formulas as
-   ! the predictor stage above
+   ! Semi-implicit Coriolis rotation (corrector)
    if (.not. has_w) then
       !$acc parallel loop gang collapse(2) &
       !$acc    present(init%fdt2_bcl, init%a_bcl, init%b_bcl, q_df_temp, q_df) &
@@ -244,7 +223,7 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
          end do
       end do
       !$acc end parallel loop
-   elseif (inp%implicit_coriolis_sph) then
+   else
       !$acc parallel loop gang collapse(2) &
       !$acc    present(init%kvector, init%fdt2_bcl, q_df_temp, q_df) &
       !$acc    private(rl, rm, rn, omg, Px, Py, Pz, d_inv)
@@ -264,20 +243,14 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
          end do
       end do
       !$acc end parallel loop
-   else
-      ! Sphere with explicit Coriolis (already in the volume RHS): no
-      ! rotation, just take the explicit update.
-      !$acc kernels present(q_df, q_df_temp)
-      q_df(2:4,:,:) = q_df_temp(2:4,:,:)
-      !$acc end kernels
    end if
 
    call layer_mom_boundary_df(G, inp, b, mf, init, q_df)
 
-   ! Floor thickness before extract_velocity to prevent division by ~1e-20.
+   ! Floor thickness before extract_velocity
    call poslimiter(b, G, inp, mt, q_df, init%alpha_mlswe)
 
-   ! Enforce barotropic-baroclinic velocity consistency on the corrected state.
+   ! Barotropic-baroclinic velocity consistency
    call extract_velocity(G, inp, b, mt, tsp, init, bcl, bcl%uv_df, q_df, qb_df)
    !$acc kernels present(q_df, bcl%uv_df)
    q_df(2,:,:) = bcl%uv_df(1,:,:) * q_df(1,:,:)
@@ -287,9 +260,7 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
 
    !$acc end data
 
-   ! Inter-layer (ad_mlswe) vertical viscosity, applied implicitly once per
-   ! full step rather than embedded in the RHS above.
-   ! No-op internally when inp%ad_mlswe<=0.
+   ! Implicit inter-layer viscosity (ad_mlswe > 0), once per step
    call bcl_apply_implicit_vertical_viscosity(G, inp, b, mf, init, tsp, mt, bcl, q_df, qb_df)
 
 end subroutine ti_2levels_bcl

@@ -174,7 +174,7 @@ contains
          !$acc                   btp%bcl_pprime_df, btp%bcl_dalpha,                           &
          !$acc                   btp%colloc_flux_df, btp%ope_pp_df,                            &
          !$acc                   btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n)
-         !$acc enter data copyin(btp%etacor_src_df, btp%bcl_pprime_face_df)
+         !$acc enter data copyin(btp%etacor_src_df, btp%bcl_pprime_face_df, btp%flux_match_df, btp%flux_match_face_df)
       end if
 
       ! mod_variables (bcl_CS)
