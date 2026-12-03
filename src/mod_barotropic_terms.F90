@@ -51,7 +51,7 @@ module mod_barotropic_terms
 
         ! Walls (the radial momentum on the sphere is removed in the SSPRK update)
         if (has_walls) then
-            !$acc parallel loop async(1) present(G%face, G%intma, mf%imapl, mf%normal_vector, qb) &
+            !$acc parallel loop default(present) async(1) present(G%face, G%intma, mf%imapl, mf%normal_vector, qb) &
             !$acc    private(il, jl, kl, el, er, I, nx, ny, nz, unl) firstprivate(has_w)
             do iface = 1, G%nface
 
@@ -104,7 +104,7 @@ module mod_barotropic_terms
 
         ! Solid body rotation: momentum direction from the initial wind field
         if (has_w .and. trim(inp%test_case) == 'solid_body') then
-            !$acc parallel loop async(1) present(qb, init%qb_df)
+            !$acc parallel loop default(present) async(1) present(qb, init%qb_df)
             do I = 1, G%npoin
                 qb(3,I) = (init%qb_df(3,I)/init%qb_df(1,I)) * qb(1,I)
                 qb(4,I) = (init%qb_df(4,I)/init%qb_df(1,I)) * qb(1,I)
@@ -156,17 +156,17 @@ module mod_barotropic_terms
         has_w     = (inp%nvar_bcl == 4) ! sphere: w carried
 
         ! One thread per node
-        !$acc parallel loop gang vector &
-        !$acc    present(bcl%dpprime_visc, bcl%dpp_graduvw, bcl%dpp_uvp, &
-        !$acc            btp%btp_dpp_graduvw, &
-        !$acc            btp%pbprime_visc, qprime_df, &
-        !$acc            tsp%index_df, tsp%dpsidx_df, tsp%dpsidy_df, &
+        !$acc parallel loop async(1) default(present) gang vector         &
+        !$acc    present(bcl%dpprime_visc, bcl%dpp_graduvw, bcl%dpp_uvp,  &
+        !$acc            btp%btp_dpp_graduvw,                             &
+        !$acc            btp%pbprime_visc, qprime_df,                     &
+        !$acc            tsp%index_df, tsp%dpsidx_df, tsp%dpsidy_df,      &
         !$acc            tsp%dpsidz_df, tsp%dpsidz_df_x, tsp%dpsidz_df_y, &
-        !$acc            tsp%dpsidz_df_z) &
-        !$acc    firstprivate(npoin_l, nlayers_l, npts_l, has_w) &
-        !$acc    private(dhdx, dhdy, dhdz, dpp, &
-        !$acc            du_dx, du_dy, du_dz, dv_dx, dv_dy, dv_dz, &
-        !$acc            dw_dx, dw_dy, dw_dz, &
+        !$acc            tsp%dpsidz_df_z)                                 &
+        !$acc    firstprivate(npoin_l, nlayers_l, npts_l, has_w)          &
+        !$acc    private(dhdx, dhdy, dhdz, dpp,                           &
+        !$acc            du_dx, du_dy, du_dz, dv_dx, dv_dy, dv_dz,        &
+        !$acc            dw_dx, dw_dy, dw_dz,                             &
         !$acc            btg, pbps, I)
         do Iq = 1, npoin_l
             btg = 0.0; pbps = 0.0
@@ -237,9 +237,9 @@ module mod_barotropic_terms
         !$acc end parallel loop
 
         ! Layer coefficients at the quad points
-        !$acc parallel loop gang vector                                            &
-        !$acc    private(pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1,            &
-        !$acc            H_b, H_bclq, flux, pbq, hi, I)                          &
+        !$acc parallel loop async(1) default(present) gang vector                  &
+        !$acc    private(pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1,              &
+        !$acc            H_b, H_bclq, flux, pbq, hi, I)                            &
         !$acc    firstprivate(npoin_q_l, nlayers_l, npts_l, has_w)                 &
         !$acc    present(tsp%indexq, tsp%psih, qprime_df, alpha_mlswe, pbprime_df, &
         !$acc            btp%bcl_H, btp%bcl_flux, btp%bcl_btp_flux, btp%pbq)
@@ -314,6 +314,8 @@ module mod_barotropic_terms
            end if
         end do
         !$acc end parallel loop
+
+       !$acc wait(1)   ! queue 1 work of this routine done before returning
 
     end subroutine btp_bcl_coeffs_qdf
 

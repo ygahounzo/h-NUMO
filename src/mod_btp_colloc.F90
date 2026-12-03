@@ -22,6 +22,7 @@ module mod_btp_colloc
    real    :: colloc_ninv     = 1.0      ! 1/(number of sub-stages): sums -> averages
    real    :: wst             = 1.0      ! SSPRK weight of the current stage
    logical :: colloc_geom_set = .false.  ! GPU pair geometry is set
+   logical :: colloc_gather_set = .false. ! GPU face-gather table is set
 
 contains
 
@@ -70,6 +71,7 @@ contains
       use mod_initial,   only: initial
       use mod_constants, only: gravity
       use mod_variables, only: btp_CS
+      use mod_openacc_utilities, only: acc_scale_slice, acc_nchunk
 
       implicit none
 
@@ -81,7 +83,7 @@ contains
 
       real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in) :: qprime_df
 
-      integer :: I, k, nv, npoin_l, nlayers_l
+      integer :: I, k, nv, npoin_l, nlayers_l, iarr, ichk
       real    :: pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1, H_b, flux(3,3), g_l, dry_l
       logical :: has_w
 
@@ -92,21 +94,29 @@ contains
       g_l       = gravity
       dry_l     = inp%dry_cutoff
 
-      ! Zero the accumulators (ope2_ave_df, uvb_ave_df: mod_rk_mlswe)
-      !$acc kernels async(1) present(btp%ope_ave_df, btp%Qu_ave_df, btp%Qv_ave_df, btp%Qw_ave_df,    &
-      !$acc                  btp%tau_bot_ave_df, btp%btp_mass_flux_ave_df,                         &
-      !$acc                  btp%btp_mass_flux_face_ave_df, btp%one_plus_eta_edge_2_ave_df,        &
-      !$acc                  btp%Qu_face_ave_df, btp%Qv_face_ave_df, btp%Qw_face_ave_df,           &
-      !$acc                  btp%uvb_face_ave_df, btp%ope_face_ave_df, btp%ope2_face_ave_df)
-      btp%ope_ave_df             = 0.0
-      btp%Qu_ave_df              = 0.0;  btp%Qv_ave_df                  = 0.0
-      btp%Qw_ave_df              = 0.0;  btp%tau_bot_ave_df             = 0.0
-      btp%btp_mass_flux_ave_df   = 0.0;  btp%btp_mass_flux_face_ave_df  = 0.0
-      btp%one_plus_eta_edge_2_ave_df = 0.0
-      btp%Qu_face_ave_df         = 0.0;  btp%Qv_face_ave_df             = 0.0
-      btp%Qw_face_ave_df         = 0.0;  btp%uvb_face_ave_df            = 0.0
-      btp%ope_face_ave_df        = 0.0;  btp%ope2_face_ave_df           = 0.0
-      !$acc end kernels
+      ! Zero the accumulators (ope2_ave_df, uvb_ave_df: mod_rk_mlswe):
+      ! one kernel, one gang per (array, chunk)
+      !$acc parallel loop gang collapse(2) async(1) default(present)
+      do iarr = 1, 14
+         do ichk = 1, acc_nchunk
+            select case (iarr)
+            case ( 1); call acc_scale_slice(btp%ope_ave_df, size(btp%ope_ave_df), 0.0, ichk, acc_nchunk)
+            case ( 2); call acc_scale_slice(btp%Qu_ave_df, size(btp%Qu_ave_df), 0.0, ichk, acc_nchunk)
+            case ( 3); call acc_scale_slice(btp%Qv_ave_df, size(btp%Qv_ave_df), 0.0, ichk, acc_nchunk)
+            case ( 4); call acc_scale_slice(btp%Qw_ave_df, size(btp%Qw_ave_df), 0.0, ichk, acc_nchunk)
+            case ( 5); call acc_scale_slice(btp%tau_bot_ave_df, size(btp%tau_bot_ave_df), 0.0, ichk, acc_nchunk)
+            case ( 6); call acc_scale_slice(btp%btp_mass_flux_ave_df, size(btp%btp_mass_flux_ave_df), 0.0, ichk, acc_nchunk)
+            case ( 7); call acc_scale_slice(btp%btp_mass_flux_face_ave_df, size(btp%btp_mass_flux_face_ave_df), 0.0, ichk, acc_nchunk)
+            case ( 8); call acc_scale_slice(btp%one_plus_eta_edge_2_ave_df, size(btp%one_plus_eta_edge_2_ave_df), 0.0, ichk, acc_nchunk)
+            case ( 9); call acc_scale_slice(btp%Qu_face_ave_df, size(btp%Qu_face_ave_df), 0.0, ichk, acc_nchunk)
+            case (10); call acc_scale_slice(btp%Qv_face_ave_df, size(btp%Qv_face_ave_df), 0.0, ichk, acc_nchunk)
+            case (11); call acc_scale_slice(btp%Qw_face_ave_df, size(btp%Qw_face_ave_df), 0.0, ichk, acc_nchunk)
+            case (12); call acc_scale_slice(btp%uvb_face_ave_df, size(btp%uvb_face_ave_df), 0.0, ichk, acc_nchunk)
+            case (13); call acc_scale_slice(btp%ope_face_ave_df, size(btp%ope_face_ave_df), 0.0, ichk, acc_nchunk)
+            case (14); call acc_scale_slice(btp%ope2_face_ave_df, size(btp%ope2_face_ave_df), 0.0, ichk, acc_nchunk)
+            end select
+         end do
+      end do
 
       colloc_ninv = 1.0 / real(inp%kstages * init%N_btp)
 
@@ -118,7 +128,7 @@ contains
       !$acc update device(btp%bcl_dalpha) async(1)
 
       ! Layer coefficients at the nodes
-      !$acc parallel loop gang vector async(1)                                              &
+      !$acc parallel loop default(present) gang vector async(1)                             &
       !$acc    present(qprime_df, init%alpha_mlswe, btp%bcl_H_df, btp%bcl_flux_df,          &
       !$acc            btp%bcl_btp_flux_df, btp%bcl_pprime_df)                              &
       !$acc    private(k, pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1, H_b, flux)           &
@@ -228,11 +238,18 @@ contains
 
       ! 2. Volume terms, 3. local face fluxes
       if (inp%lgpu_kernels) then
+         ! GPU: the face kernel stores the face fluxes; the volume kernel then adds them
+         ! at each node in a fixed order (no atomics, run-to-run reproducible)
+         if (.not. colloc_gather_set) then
+            call btp_colloc_gather_setup(G, b, mf, btp)
+            colloc_gather_set = .true.
+         end if
+         call btp_colloc_faces(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
          call btp_colloc_volume_gpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
       else
          call btp_colloc_volume_cpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
+         call btp_colloc_faces(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
       end if
-      call btp_colloc_faces(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
 
       ! 4. Receive the neighbour states, 5. MPI face fluxes
       ! (the eta_cor source is added in the SSPRK update, mod_rk_mlswe)
@@ -448,7 +465,7 @@ contains
       ngl_l     = b%ngl
 
       ! Volume quadrature points
-      !$acc parallel loop gang vector collapse(3) async(1)                                     &
+      !$acc parallel loop default(present) gang vector collapse(3) async(1)                    &
       !$acc    present(G%intma, G%intma_dg_quad, b%psiqx, b%psiqy, btp%ope_ave_df,             &
       !$acc            btp%ope2_ave_df, btp%Qu_ave_df, btp%Qv_ave_df, btp%Qw_ave_df,           &
       !$acc            btp%tau_bot_ave_df, btp%btp_mass_flux_ave_df, btp%uvb_ave_df,           &
@@ -520,7 +537,7 @@ contains
       !$acc end parallel loop
 
       ! Face quadrature points
-      !$acc parallel loop gang vector collapse(2) async(1)                                     &
+      !$acc parallel loop default(present) gang vector collapse(2) async(1)                    &
       !$acc    present(b%psiq, btp%btp_mass_flux_face_ave_df, btp%Qu_face_ave_df,              &
       !$acc            btp%Qv_face_ave_df, btp%Qw_face_ave_df, btp%ope_face_ave_df,            &
       !$acc            btp%ope2_face_ave_df, btp%one_plus_eta_edge_2_ave_df,                   &
@@ -627,13 +644,10 @@ contains
 
       call flux_match_weights(b, pn, pw, fac)
 
-      ! Accumulators are filled on async queue 1
-      !$acc wait(1)
-
       if (.not. is_sphere_geometry(inp%geometry_type)) then
 
          ! Volume: x-flux along eta, y-flux along xi
-         !$acc parallel loop gang vector present(G%intma, btp%btp_mass_flux_ave_df) &
+         !$acc parallel loop async(1) default(present) gang vector present(G%intma, btp%btp_mass_flux_ave_df) &
          !$acc    copyin(pn, pw) private(a, I, n, m)
          do ie = 1, nelem_l
             do n = 1, ngl_l
@@ -662,7 +676,7 @@ contains
          !$acc end parallel loop
 
          ! Faces: along the face
-         !$acc parallel loop gang vector collapse(2) present(btp%btp_mass_flux_face_ave_df) &
+         !$acc parallel loop async(1) default(present) gang vector collapse(2) present(btp%btp_mass_flux_face_ave_df) &
          !$acc    copyin(pn, pw) private(a, n)
          do iface = 1, nface_l
             do iv = 1, 2
@@ -678,13 +692,14 @@ contains
          end do
          !$acc end parallel loop
 
+         !$acc wait(1)   ! queue 1 work of this routine done before returning
          return
       end if
 
       ! Sphere
       ! Contravariant fluxes J grad(xi,eta,zeta).F
-      !$acc parallel loop gang vector collapse(3) &
-      !$acc    present(G%intma, tsp%wjac_df, mt%ksi_x, mt%ksi_y, mt%ksi_z, mt%eta_x, mt%eta_y,   &
+      !$acc parallel loop async(1) default(present) gang vector collapse(3)                                    &
+      !$acc    present(G%intma, tsp%wjac_df, mt%ksi_x, mt%ksi_y, mt%ksi_z, mt%eta_x, mt%eta_y,                 &
       !$acc            mt%eta_z, mt%zeta_x, mt%zeta_y, mt%zeta_z, btp%btp_mass_flux_ave_df, btp%flux_match_df) &
       !$acc    copyin(wg) private(I, jac, f1, f2, f3)
       do ie = 1, nelem_l
@@ -704,7 +719,9 @@ contains
       !$acc end parallel loop
 
       ! Scale: xi-term along eta, eta-term along xi, zeta-term along both
-      !$acc parallel loop gang vector present(G%intma, btp%flux_match_df) copyin(pn, pw) private(a, I, n, m)
+      !$acc parallel loop async(1) default(present) gang vector             &
+      !$acc    present(G%intma, btp%flux_match_df)                          &
+      !$acc    copyin(pn, pw) private(a, I, n, m)
       do ie = 1, nelem_l
          do n = 1, ngl_l
             a = 0.0
@@ -750,7 +767,9 @@ contains
       !$acc end parallel loop
 
       ! Faces: J_f n.F*, scaled along the face
-      !$acc parallel loop gang vector present(mf%normal_vector, mf%jac_face, btp%btp_mass_flux_face_ave_df, btp%flux_match_face_df) &
+      !$acc parallel loop async(1) default(present) gang vector                                &
+      !$acc    present(mf%normal_vector, mf%jac_face, btp%btp_mass_flux_face_ave_df,           &
+      !$acc            btp%flux_match_face_df)                                                 &
       !$acc    copyin(pn, pw, wg) private(a, n)
       do iface = 1, nface_l
          do n = 1, ngl_l
@@ -768,6 +787,8 @@ contains
          end do
       end do
       !$acc end parallel loop
+
+      !$acc wait(1)   ! queue 1 work of this routine done before returning
 
    end subroutine btp_colloc_flux_match
 
@@ -810,13 +831,10 @@ contains
       wqy     = b%wnqy(:)
       wqf     = b%wnq(:)
 
-      ! Interpolation (btp_colloc_to_quad) runs on async queue 1
-      !$acc wait(1)
-
-      !$acc parallel loop gang vector collapse(3)                                                  &
+      !$acc parallel loop async(1) default(present) gang vector collapse(3)                          &
       !$acc    present(G%intma, G%intma_dg_quad, b%psiqx, b%psiqy, tsp%wjac,                         &
       !$acc            mt%ksiq_x, mt%ksiq_y, mt%ksiq_z, mt%etaq_x, mt%etaq_y, mt%etaq_z,             &
-      !$acc            mt%zetaq_x, mt%zetaq_y, mt%zetaq_z, btp%flux_match_df, btp%btp_mass_flux_ave)              &
+      !$acc            mt%zetaq_x, mt%zetaq_y, mt%zetaq_z, btp%flux_match_df, btp%btp_mass_flux_ave) &
       !$acc    copyin(wqx, wqy) private(Iq, I, n, m, hi, t1, t2, t3, jac, det, a11, a12, a13, a21, a22, a23, a31, a32, a33)
       do ie = 1, nelem_l
          do iqy = 1, nqy_l
@@ -853,7 +871,7 @@ contains
       end do
       !$acc end parallel loop
 
-      !$acc parallel loop gang vector collapse(2)                                                  &
+      !$acc parallel loop async(1) default(present) gang vector collapse(2)                                          &
       !$acc    present(b%psiq, mf%normal_vector_q, mf%jac_faceq, btp%flux_match_face_df, btp%btp_mass_flux_face_ave) &
       !$acc    copyin(wqf) private(n, gq, un, d)
       do iface = 1, nface_l
@@ -875,6 +893,8 @@ contains
          end do
       end do
       !$acc end parallel loop
+
+      !$acc wait(1)   ! queue 1 work of this routine done before returning
 
    end subroutine btp_colloc_flux_match_quad
 
@@ -935,7 +955,7 @@ contains
       npoin_l = G%npoin
       dt_l    = inp%dt
 
-      !$acc parallel loop gang vector present(q_df, qb_df, mt%massinv, btp%etacor_src_df) &
+      !$acc parallel loop default(present) gang vector present(q_df, qb_df, mt%massinv, btp%etacor_src_df) &
       !$acc    firstprivate(dt_l)
       do I = 1, npoin_l
          btp%etacor_src_df(I) = (sum(q_df(1,I,:)) - qb_df(1,I)) / (dt_l * mt%massinv(I))
@@ -1004,6 +1024,10 @@ contains
 
       neq = 3
       if (has_w) neq = 4
+
+      ! Momentum components of the split-form pressure (u, v; and w on the sphere).
+      ! Restored: this line was lost in e2276ca, leaving nv unset on the CPU path
+      nv = neq - 1
 
       ! Split-form pair weights, h(j,i) = -h(i,j)
       do kx = 1, b%nglx
@@ -1270,11 +1294,11 @@ contains
       real    :: sum_up2, sum_uv, sum_vu, sum_vp2, sum_uw, sum_vw, sum_ww, sum_wu, sum_wv
       real    :: cfx, cfy, cfz
       real    :: e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z
-      real    :: F(3,4), S(4)
       real    :: r1, r2, r3, r4               ! RHS of mass, u, v, w at the node
       real    :: ji1, ji2, ji3                ! Jacobian factors of the node in a pressure pair
       real    :: H_bcl_qij, f_ij
       integer :: I, Iq, ie, kx, ky, l, m, ieq, neq, nelem_l, nglx_l, ngly_l, nlayers_l
+      integer :: fi, iqf, ifc, ngl_l
       integer :: botfr_l
       real    :: cd_l, alpha_bot_l
       logical :: has_w
@@ -1288,6 +1312,7 @@ contains
       nelem_l     = G%nelem
       nglx_l      = b%nglx
       ngly_l      = b%ngly
+      ngl_l       = b%ngl
       nlayers_l   = inp%nlayers
       neq = 3
       if (has_w) neq = 4
@@ -1302,7 +1327,7 @@ contains
       end if
 
       ! 1. Node physics, averages and fluxes (one thread per node)
-      !$acc parallel loop gang vector collapse(3) async(1)                                       &
+      !$acc parallel loop default(present) gang vector collapse(3) async(1)                      &
       !$acc    present(G%intma, qb_df, init%pbprime_df, init%coriolis_df, init%kvector,          &
       !$acc            init%tau_wind_df, init%grad_zbot_df, tsp%wjac_df,                         &
       !$acc            mt%ksi_x, mt%ksi_y, mt%ksi_z, mt%eta_x, mt%eta_y, mt%eta_z,               &
@@ -1316,7 +1341,7 @@ contains
       !$acc            sum_up2, sum_uv, sum_vu, sum_vp2, sum_uw, sum_vw, sum_ww, sum_wu,         &
       !$acc            sum_wv, cfx, cfy, cfz, tb_u, tb_v, tb_w, sc_x, sc_y, sc_z,                &
       !$acc            qu, quv, qvu, qv, quz, qvz, qwu, qwv, qw,                                 &
-      !$acc            e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z, F, S, ieq)                   &
+      !$acc            e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z)                              &
       !$acc    firstprivate(has_w, neq, botfr_l, cd_l, alpha_bot_l, g_l, wst_l,                  &
       !$acc                 nglx_l, ngly_l, nlayers_l)
       do ie = 1, nelem_l
@@ -1432,33 +1457,37 @@ contains
                e_x = mt%ksi_x(kx,ky,1,ie);  e_y = mt%ksi_y(kx,ky,1,ie);  e_z = mt%ksi_z(kx,ky,1,ie)
                n_x = mt%eta_x(kx,ky,1,ie);  n_y = mt%eta_y(kx,ky,1,ie);  n_z = mt%eta_z(kx,ky,1,ie)
 
-               ! F(direction, equation), S(equation): mass, u, v, w
-               F(1,1) = udp;       F(2,1) = vdp;       F(3,1) = wdp
-               F(1,2) = qu;        F(2,2) = quv;       F(3,2) = quz
-               F(1,3) = qvu;       F(2,3) = qv;        F(3,3) = qvz
-               F(1,4) = qwu;       F(2,4) = qwv;       F(3,4) = qw
-
-               S(1) = 0.0;  S(2) = sc_x;  S(3) = sc_y;  S(4) = sc_z
-
-               ! Weighted contravariant fluxes
+               ! Weighted contravariant fluxes, written per equation with scalars: arrays
+               ! indexed by the run-time equation count were kept in local memory.
+               ! Fluxes: mass (udp, vdp, wdp), u (qu, quv, quz), v (qvu, qv, qvz), w (qwu, qwv, qw);
+               ! sources: none, sc_x, sc_y, sc_z
                if (has_w) then
                   c_x = mt%zeta_x(kx,ky,1,ie);  c_y = mt%zeta_y(kx,ky,1,ie);  c_z = mt%zeta_z(kx,ky,1,ie)
-                  !$acc loop seq
-                  do ieq = 1, neq
-                     btp%colloc_flux_df(1,ieq,Iq) = wq * (e_x*F(1,ieq) + e_y*F(2,ieq) + e_z*F(3,ieq))
-                     btp%colloc_flux_df(2,ieq,Iq) = wq * (n_x*F(1,ieq) + n_y*F(2,ieq) + n_z*F(3,ieq))
-                     btp%colloc_flux_df(3,ieq,Iq) = wq * (c_x*F(1,ieq) + c_y*F(2,ieq) + c_z*F(3,ieq) + S(ieq))
-                  end do
+                  btp%colloc_flux_df(1,1,Iq) = wq * (e_x*udp + e_y*vdp + e_z*wdp)
+                  btp%colloc_flux_df(2,1,Iq) = wq * (n_x*udp + n_y*vdp + n_z*wdp)
+                  btp%colloc_flux_df(3,1,Iq) = wq * (c_x*udp + c_y*vdp + c_z*wdp)
+                  btp%colloc_flux_df(1,2,Iq) = wq * (e_x*qu + e_y*quv + e_z*quz)
+                  btp%colloc_flux_df(2,2,Iq) = wq * (n_x*qu + n_y*quv + n_z*quz)
+                  btp%colloc_flux_df(3,2,Iq) = wq * (c_x*qu + c_y*quv + c_z*quz + sc_x)
+                  btp%colloc_flux_df(1,3,Iq) = wq * (e_x*qvu + e_y*qv + e_z*qvz)
+                  btp%colloc_flux_df(2,3,Iq) = wq * (n_x*qvu + n_y*qv + n_z*qvz)
+                  btp%colloc_flux_df(3,3,Iq) = wq * (c_x*qvu + c_y*qv + c_z*qvz + sc_y)
+                  btp%colloc_flux_df(1,4,Iq) = wq * (e_x*qwu + e_y*qwv + e_z*qw)
+                  btp%colloc_flux_df(2,4,Iq) = wq * (n_x*qwu + n_y*qwv + n_z*qw)
+                  btp%colloc_flux_df(3,4,Iq) = wq * (c_x*qwu + c_y*qwv + c_z*qw + sc_z)
                   btp%colloc_flux_df(3,2,Iq) = btp%colloc_flux_df(3,2,Iq) + wq * c_x * Hq
                   btp%colloc_flux_df(3,3,Iq) = btp%colloc_flux_df(3,3,Iq) + wq * c_y * Hq
                   btp%colloc_flux_df(3,4,Iq) = btp%colloc_flux_df(3,4,Iq) + wq * c_z * Hq
                else
-                  !$acc loop seq
-                  do ieq = 1, neq
-                     btp%colloc_flux_df(1,ieq,Iq) = wq * (e_x*F(1,ieq) + e_y*F(2,ieq))
-                     btp%colloc_flux_df(2,ieq,Iq) = wq * (n_x*F(1,ieq) + n_y*F(2,ieq))
-                     btp%colloc_flux_df(3,ieq,Iq) = wq * S(ieq)
-                  end do
+                  btp%colloc_flux_df(1,1,Iq) = wq * (e_x*udp + e_y*vdp)
+                  btp%colloc_flux_df(2,1,Iq) = wq * (n_x*udp + n_y*vdp)
+                  btp%colloc_flux_df(3,1,Iq) = 0.0
+                  btp%colloc_flux_df(1,2,Iq) = wq * (e_x*qu + e_y*quv)
+                  btp%colloc_flux_df(2,2,Iq) = wq * (n_x*qu + n_y*quv)
+                  btp%colloc_flux_df(3,2,Iq) = wq * sc_x
+                  btp%colloc_flux_df(1,3,Iq) = wq * (e_x*qvu + e_y*qv)
+                  btp%colloc_flux_df(2,3,Iq) = wq * (n_x*qvu + n_y*qv)
+                  btp%colloc_flux_df(3,3,Iq) = wq * sc_y
                end if
 
             end do
@@ -1467,12 +1496,14 @@ contains
       !$acc end parallel loop
 
       ! 2. Each node: own term, row, column and pressure pairs (one thread per node)
-      !$acc parallel loop gang vector collapse(3) async(1)                                       &
-      !$acc    present(G%intma, b%dpsix, b%dpsiy, b%wglx, b%wgly, btp%colloc_flux_df,            &
-      !$acc            btp%ope_pp_df, btp%bcl_dalpha, btp%colloc_jac_df, btp%colloc_h_e,         &
-      !$acc            btp%colloc_h_n, rhs_btp)                                                  &
-      !$acc    private(Iq, I, l, m, r1, r2, r3, r4, ji1, ji2, ji3, H_bcl_qij, f_ij)              &
-      !$acc    firstprivate(has_w, nglx_l, ngly_l, nlayers_l)
+      !    unroll(1) on the seq loops: unrolling the layer sum inside the pair loops took
+      !    186 registers per thread (2 blocks/SM); without it 100 (no spills), 27% faster
+      !$acc parallel loop default(present) gang vector collapse(3) async(1)                       &
+      !$acc    present(G%intma, b%dpsix, b%dpsiy, b%wglx, b%wgly, btp%colloc_flux_df,             &
+      !$acc            btp%ope_pp_df, btp%bcl_dalpha, btp%colloc_jac_df, btp%colloc_h_e,          &
+      !$acc            btp%colloc_h_n, rhs_btp, btp%colloc_gather_df, btp%colloc_face_flux_df)    &
+      !$acc    private(Iq, I, l, m, r1, r2, r3, r4, ji1, ji2, ji3, H_bcl_qij, f_ij, fi, iqf, ifc) &
+      !$acc    firstprivate(has_w, nglx_l, ngly_l, nlayers_l, ngl_l)
       do ie = 1, nelem_l
          do ky = 1, ngly_l
             do kx = 1, nglx_l
@@ -1487,7 +1518,7 @@ contains
                if (has_w) r4 = btp%colloc_flux_df(3,4,Iq)
 
                ! dHde Terms
-               !$acc loop seq
+               !$acc loop seq unroll(1)
                do l = 1, nglx_l
                   I  = G%intma(l, ky, 1, ie)
                   r1 = r1 + b%dpsix(kx, l) * btp%colloc_flux_df(1,1,I)
@@ -1497,7 +1528,7 @@ contains
                end do
 
                ! dHdn Terms
-               !$acc loop seq
+               !$acc loop seq unroll(1)
                do l = 1, ngly_l
                   I  = G%intma(kx, l, 1, ie)
                   r1 = r1 + b%dpsiy(ky, l) * btp%colloc_flux_df(2,1,I)
@@ -1512,12 +1543,12 @@ contains
                ji3 = 0.0
                if (has_w) ji3 = btp%colloc_jac_df(3,1,Iq)
 
-               !$acc loop seq
+               !$acc loop seq unroll(1)
                do l = 1, nglx_l
                   if (l /= kx) then
                      I = G%intma(l, ky, 1, ie)
                      H_bcl_qij = 0.0
-                     !$acc loop seq
+                     !$acc loop seq unroll(1)
                      do m = 1, nlayers_l
                         H_bcl_qij = H_bcl_qij + btp%bcl_dalpha(m) * btp%ope_pp_df(m,Iq) * btp%ope_pp_df(m,I)
                      end do
@@ -1534,12 +1565,12 @@ contains
                ji3 = 0.0
                if (has_w) ji3 = btp%colloc_jac_df(3,2,Iq)
 
-               !$acc loop seq
+               !$acc loop seq unroll(1)
                do l = 1, ngly_l
                   if (l /= ky) then
                      I = G%intma(kx, l, 1, ie)
                      H_bcl_qij = 0.0
-                     !$acc loop seq
+                     !$acc loop seq unroll(1)
                      do m = 1, nlayers_l
                         H_bcl_qij = H_bcl_qij + btp%bcl_dalpha(m) * btp%ope_pp_df(m,Iq) * btp%ope_pp_df(m,I)
                      end do
@@ -1548,6 +1579,34 @@ contains
                      r3   = r3 + f_ij * (ji2 + btp%colloc_jac_df(2,2,I))
                      if (has_w) r4 = r4 + f_ij * (ji3 + btp%colloc_jac_df(3,2,I))
                   end if
+               end do
+
+               ! Face terms (stored by btp_colloc_faces), added in a fixed order:
+               ! xi-face, then eta-face. Left side subtracts, right side adds.
+               !$acc loop seq unroll(1)
+               do l = 1, 2
+
+                  fi = btp%colloc_gather_df(l, Iq)
+
+                  if (fi /= 0) then
+
+                     iqf = mod(abs(fi) - 1, ngl_l) + 1      ! face point
+                     ifc = (abs(fi) - 1) / ngl_l + 1        ! face
+
+                     if (fi < 0) then
+                        r1 = r1 - btp%colloc_face_flux_df(1,iqf,ifc)
+                        r2 = r2 - btp%colloc_face_flux_df(2,iqf,ifc)
+                        r3 = r3 - btp%colloc_face_flux_df(3,iqf,ifc)
+                        if (has_w) r4 = r4 - btp%colloc_face_flux_df(4,iqf,ifc)
+                     else
+                        r1 = r1 + btp%colloc_face_flux_df(1,iqf,ifc)
+                        r2 = r2 + btp%colloc_face_flux_df(2,iqf,ifc)
+                        r3 = r3 + btp%colloc_face_flux_df(3,iqf,ifc)
+                        if (has_w) r4 = r4 + btp%colloc_face_flux_df(4,iqf,ifc)
+                     end if
+
+                  end if
+
                end do
 
                ! Store RHS
@@ -1588,7 +1647,7 @@ contains
       nglx_l  = b%nglx
       ngly_l  = b%ngly
 
-      !$acc parallel loop gang vector collapse(3) async(1)                                   &
+      !$acc parallel loop default(present) gang vector collapse(3) async(1)                  &
       !$acc    present(G%intma, b%wglx, b%wgly, tsp%wjac_df, btp%colloc_jac_df,              &
       !$acc            mt%ksi_x, mt%ksi_y, mt%ksi_z, mt%eta_x, mt%eta_y, mt%eta_z)           &
       !$acc    private(Iq)
@@ -1611,7 +1670,7 @@ contains
       end do
       !$acc end parallel loop
 
-      !$acc parallel loop gang vector collapse(2) async(1) present(b%wglx, b%dpsix, btp%colloc_h_e)
+      !$acc parallel loop default(present) gang vector collapse(2) async(1) present(b%wglx, b%dpsix, btp%colloc_h_e)
       do kx = 1, nglx_l
          do l = 1, nglx_l
             btp%colloc_h_e(kx,l) = b%wglx(l)*b%dpsix(kx,l) - b%wglx(kx)*b%dpsix(l,kx)
@@ -1619,7 +1678,7 @@ contains
       end do
       !$acc end parallel loop
 
-      !$acc parallel loop gang vector collapse(2) async(1) present(b%wgly, b%dpsiy, btp%colloc_h_n)
+      !$acc parallel loop default(present) gang vector collapse(2) async(1) present(b%wgly, b%dpsiy, btp%colloc_h_n)
       do ky = 1, ngly_l
          do l = 1, ngly_l
             btp%colloc_h_n(ky,l) = b%wgly(l)*b%dpsiy(ky,l) - b%wgly(ky)*b%dpsiy(l,ky)
@@ -1671,7 +1730,7 @@ contains
       real    :: wq_flux_pb, wq_flux_u, wq_flux_v, wq_flux_w
       real    :: g_l, dry_l, wst_l
       integer :: ngl_f, nlayers_f, nface_f
-      logical :: has_w
+      logical :: has_w, gather_l
 
       ! Scalar copies
       ngl_f     = b%ngl
@@ -1681,27 +1740,28 @@ contains
       g_l       = gravity
       dry_l     = inp%dry_cutoff
       wst_l     = wst
+      gather_l  = inp%lgpu_kernels   ! GPU: fluxes gathered by btp_colloc_volume_gpu
 
-      !$acc parallel loop gang vector collapse(2) async(1)                                     &
-      !$acc    present(G%face, G%face_type, G%intma, mf%imapl, mf%imapr, mf%normal_vector,     &
-      !$acc            mf%jac_face, qb, qprime_df, init%pbprime_df, init%alpha_mlswe,          &
-      !$acc            btp%bcl_dalpha, btp%bcl_pprime_face_df, rhs_btp,                        &
-      !$acc            btp%btp_mass_flux_face_ave_df, btp%Qu_face_ave_df, btp%Qv_face_ave_df,  &
-      !$acc            btp%Qw_face_ave_df, btp%ope_face_ave_df, btp%ope2_face_ave_df,          &
-      !$acc            btp%one_plus_eta_edge_2_ave_df, btp%uvb_face_ave_df)                    &
-      !$acc    private(el, er, I_l, I_r, k, wq, nxl, nyl, nzl, un, pbl, pbr, clam,            &
-      !$acc            one_eta, one_eta2, half_clam, quarter_clam, pU_L, pU_R, half_clam_dqb2, &
-      !$acc            pbpert_edge, qbl, qbr, c_minus, c_plus, ul, ur, vl, vr, wl, wr,         &
-      !$acc            opl, opr, oe2_Hql, oe2_Hqr, H_bcl_qlr,                                  &
-      !$acc            Qu_ql1, Qu_ql2, Qu_ql3, Qu_qr1, Qu_qr2, Qu_qr3,                         &
-      !$acc            Qv_ql1, Qv_ql2, Qv_ql3, Qv_qr1, Qv_qr2, Qv_qr3,                         &
-      !$acc            Qw_ql1, Qw_ql2, Qw_ql3, Qw_qr1, Qw_qr2, Qw_qr3,                         &
-      !$acc            flux_edge_x, flux_edge_y, flux_edge_z, flux_pb, flux_u, flux_v, flux_w, &
-      !$acc            pprime_lk, pprime_rk, pprime_lk1, pprime_rk1,                           &
-      !$acc            pkl, pkr, ukl, ukr, vkl, vkr, wkl, wkr,                                 &
-      !$acc            ope_ppl_k, ope_ppr_k, uv_cross_l, uv_cross_r,                           &
-      !$acc            wq_flux_pb, wq_flux_u, wq_flux_v, wq_flux_w)                            &
-      !$acc    firstprivate(nlayers_f, has_w, g_l, dry_l, wst_l)
+      !$acc parallel loop default(present) gang vector collapse(2) async(1)                      &
+      !$acc    present(G%face, G%face_type, G%intma, mf%imapl, mf%imapr, mf%normal_vector,       &
+      !$acc            mf%jac_face, qb, qprime_df, init%pbprime_df, init%alpha_mlswe,            &
+      !$acc            btp%bcl_dalpha, btp%bcl_pprime_face_df, rhs_btp, btp%colloc_face_flux_df, &
+      !$acc            btp%btp_mass_flux_face_ave_df, btp%Qu_face_ave_df, btp%Qv_face_ave_df,    &
+      !$acc            btp%Qw_face_ave_df, btp%ope_face_ave_df, btp%ope2_face_ave_df,            &
+      !$acc            btp%one_plus_eta_edge_2_ave_df, btp%uvb_face_ave_df)                      &
+      !$acc    private(el, er, I_l, I_r, k, wq, nxl, nyl, nzl, un, pbl, pbr, clam,               &
+      !$acc            one_eta, one_eta2, half_clam, quarter_clam, pU_L, pU_R, half_clam_dqb2,   &
+      !$acc            pbpert_edge, qbl, qbr, c_minus, c_plus, ul, ur, vl, vr, wl, wr,           &
+      !$acc            opl, opr, oe2_Hql, oe2_Hqr, H_bcl_qlr,                                    &
+      !$acc            Qu_ql1, Qu_ql2, Qu_ql3, Qu_qr1, Qu_qr2, Qu_qr3,                           &
+      !$acc            Qv_ql1, Qv_ql2, Qv_ql3, Qv_qr1, Qv_qr2, Qv_qr3,                           &
+      !$acc            Qw_ql1, Qw_ql2, Qw_ql3, Qw_qr1, Qw_qr2, Qw_qr3,                           &
+      !$acc            flux_edge_x, flux_edge_y, flux_edge_z, flux_pb, flux_u, flux_v, flux_w,   &
+      !$acc            pprime_lk, pprime_rk, pprime_lk1, pprime_rk1,                             &
+      !$acc            pkl, pkr, ukl, ukr, vkl, vkr, wkl, wkr,                                   &
+      !$acc            ope_ppl_k, ope_ppr_k, uv_cross_l, uv_cross_r,                             &
+      !$acc            wq_flux_pb, wq_flux_u, wq_flux_v, wq_flux_w)                              &
+      !$acc    firstprivate(nlayers_f, has_w, g_l, dry_l, wst_l, gather_l)
       do iface = 1, nface_f
          do iquad = 1, ngl_f
 
@@ -1921,30 +1981,40 @@ contains
                wq_flux_v  = wq * flux_v
                wq_flux_w  = wq * flux_w
 
-               ! Store RHS: left and right sides
-               !$acc atomic update
-               rhs_btp(1,I_l) = rhs_btp(1,I_l) - wq_flux_pb
-               !$acc atomic update
-               rhs_btp(2,I_l) = rhs_btp(2,I_l) - wq_flux_u
-               !$acc atomic update
-               rhs_btp(3,I_l) = rhs_btp(3,I_l) - wq_flux_v
-               if (has_w) then
-                  !$acc atomic update
-                  rhs_btp(4,I_l) = rhs_btp(4,I_l) - wq_flux_w
-               end if
+               ! GPU: store the face flux; btp_colloc_volume_gpu adds it to the RHS
+               if (gather_l) then
+                  btp%colloc_face_flux_df(1,iquad,iface) = wq_flux_pb
+                  btp%colloc_face_flux_df(2,iquad,iface) = wq_flux_u
+                  btp%colloc_face_flux_df(3,iquad,iface) = wq_flux_v
+                  btp%colloc_face_flux_df(4,iquad,iface) = wq_flux_w
+               else
 
-               if (er > 0) then
+                  ! Store RHS: left and right sides
                   !$acc atomic update
-                  rhs_btp(1,I_r) = rhs_btp(1,I_r) + wq_flux_pb
+                  rhs_btp(1,I_l) = rhs_btp(1,I_l) - wq_flux_pb
                   !$acc atomic update
-                  rhs_btp(2,I_r) = rhs_btp(2,I_r) + wq_flux_u
+                  rhs_btp(2,I_l) = rhs_btp(2,I_l) - wq_flux_u
                   !$acc atomic update
-                  rhs_btp(3,I_r) = rhs_btp(3,I_r) + wq_flux_v
+                  rhs_btp(3,I_l) = rhs_btp(3,I_l) - wq_flux_v
                   if (has_w) then
                      !$acc atomic update
-                     rhs_btp(4,I_r) = rhs_btp(4,I_r) + wq_flux_w
+                     rhs_btp(4,I_l) = rhs_btp(4,I_l) - wq_flux_w
                   end if
-               end if
+
+                  if (er > 0) then
+                     !$acc atomic update
+                     rhs_btp(1,I_r) = rhs_btp(1,I_r) + wq_flux_pb
+                     !$acc atomic update
+                     rhs_btp(2,I_r) = rhs_btp(2,I_r) + wq_flux_u
+                     !$acc atomic update
+                     rhs_btp(3,I_r) = rhs_btp(3,I_r) + wq_flux_v
+                     if (has_w) then
+                        !$acc atomic update
+                        rhs_btp(4,I_r) = rhs_btp(4,I_r) + wq_flux_w
+                     end if
+                  end if
+
+               end if  ! gather_l
 
             end if
 
@@ -1953,6 +2023,69 @@ contains
       !$acc end parallel loop
 
    end subroutine btp_colloc_faces
+
+   subroutine btp_colloc_gather_setup(G, b, mf, btp)
+
+      ! GPU face gather table (set once): for each node, the face point of its xi-face
+      ! (local faces 5, 6) and eta-face (local faces 3, 4), as idx = iquad + ngl*(iface-1);
+      ! stored as -idx on the left side (flux subtracted), +idx on the right (added),
+      ! 0 if the node is not on such a face. MPI faces (face_type 2) are added by
+      ! btp_colloc_nbhs_faces and are left out.
+
+      use mod_basis,     only: basis
+      use mod_grid,      only: grid
+      use mod_face,      only: face_CS
+      use mod_variables, only: btp_CS
+
+      implicit none
+
+      type(grid),    intent(in)    :: G
+      type(basis),   intent(in)    :: b
+      type(face_CS), intent(in)    :: mf
+      type(btp_CS),  intent(inout) :: btp
+
+      integer :: iface, iquad, el, er, I, lface, slot, idx
+
+      btp%colloc_gather_df = 0
+
+      do iface = 1, G%nface
+
+         if (G%face_type(iface) == 2) cycle
+
+         do iquad = 1, b%ngl
+
+            idx = iquad + b%ngl * (iface - 1)
+
+            ! Left element
+            el    = G%face(7, iface)
+            lface = G%face(5, iface)
+            slot  = 2
+            if (lface == 5 .or. lface == 6) slot = 1
+
+            I = G%intma(mf%imapl(1,iquad,1,iface), mf%imapl(2,iquad,1,iface), mf%imapl(3,iquad,1,iface), el)
+            if (btp%colloc_gather_df(slot, I) /= 0) stop '** btp_colloc_gather_setup: node set twice'
+            btp%colloc_gather_df(slot, I) = -idx
+
+            ! Right element
+            er = G%face(8, iface)
+            if (er > 0) then
+
+               lface = G%face(6, iface)
+               slot  = 2
+               if (lface == 5 .or. lface == 6) slot = 1
+
+               I = G%intma(mf%imapr(1,iquad,1,iface), mf%imapr(2,iquad,1,iface), mf%imapr(3,iquad,1,iface), er)
+               if (btp%colloc_gather_df(slot, I) /= 0) stop '** btp_colloc_gather_setup: node set twice'
+               btp%colloc_gather_df(slot, I) = idx
+
+            end if
+
+         end do
+      end do
+
+      !$acc update device(btp%colloc_gather_df)
+
+   end subroutine btp_colloc_gather_setup
 
 subroutine btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs)
 
@@ -2011,14 +2144,14 @@ subroutine btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs)
    if (nboun_valid < 1) return
 
    ! Store RHS: left side only
-   !$acc parallel loop gang vector collapse(2) async(1)                                     &
+   !$acc parallel loop default(present) gang vector collapse(2) async(1)                    &
    !$acc    present(ref%face_pack_list, ref%q_send, ref%q_recv, G%face, G%intma,            &
    !$acc            mf%imapl, mf%normal_vector, mf%jac_face, init%alpha_mlswe, rhs,         &
    !$acc            btp%bcl_dalpha, btp%bcl_pprime_face_df,                                 &
    !$acc            btp%btp_mass_flux_face_ave_df, btp%Qu_face_ave_df, btp%Qv_face_ave_df,  &
    !$acc            btp%Qw_face_ave_df, btp%ope_face_ave_df, btp%ope2_face_ave_df,          &
    !$acc            btp%one_plus_eta_edge_2_ave_df, btp%uvb_face_ave_df)                    &
-   !$acc    private(iface, el, I, k, ii, iv, wq, nxl, nyl, nzl, nxr, nyr, nzr,             &
+   !$acc    private(iface, el, I, k, ii, iv, wq, nxl, nyl, nzl, nxr, nyr, nzr,              &
    !$acc            ul, ur, vl, vr, wl, wr, pbl, pbr, clam, one_eta, pU_L, pU_R,            &
    !$acc            pbpert_edge, c_minus, c_plus, qbl, qbr,                                 &
    !$acc            ppl, ppr, upl, upr, vpl, vpr, wpl, wpr, pprime_lk, pprime_rk,           &

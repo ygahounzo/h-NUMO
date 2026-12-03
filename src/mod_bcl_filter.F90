@@ -156,9 +156,9 @@ contains
             kap = inp%filter_kappa
             n_act = 0
             smax  = -huge(1.0)
-            !$acc parallel loop gang vector present(G%intma, vinv, q_df, q_ref, eps_e) &
-            !$acc   private(se, etop, eall, cij, dij, Ilm, i, j, l, m, k, ep)     &
-            !$acc   firstprivate(nlayers_l, ngl_l, s0, kap)                      &
+            !$acc parallel loop default(present) gang vector present(G%intma, vinv, q_df, q_ref, eps_e) &
+            !$acc   private(se, etop, eall, cij, dij, Ilm, i, j, l, m, k, ep)                           &
+            !$acc   firstprivate(nlayers_l, ngl_l, s0, kap)                                             &
             !$acc   reduction(+:n_act) reduction(max:smax)
             do e = 1, nelem_l
                 se = -huge(1.0)
@@ -206,9 +206,9 @@ contains
         ! Pass 1: filtered values into the work arrays (input left intact),
         ! blended with the unfiltered state by the element weight eps_e
         ! (eps_e = 1 everywhere without the sensor).
-        !$acc parallel loop gang vector collapse(3)                                    &
+        !$acc parallel loop async(1) default(present) gang vector collapse(3)                       &
         !$acc   present(G%intma, b%fx, b%fy, jac_n, q_ref, qb_ref, q_wk, qb_wk, q_df, qb_df, eps_e) &
-        !$acc   private(I1, Ilm, s, fij, k, iv, l, m, ep)                                &
+        !$acc   private(I1, Ilm, s, fij, k, iv, l, m, ep)                                           &
         !$acc   firstprivate(nlayers_l, nvb_l, nvt_l, ngl_l)
         do e = 1, nelem_l
             do j = 1, ngl_l
@@ -268,7 +268,7 @@ contains
         !$acc end parallel loop
 
         ! Pass 2: copy back; pb' = pb - pbprime keeps the barotropic state consistent.
-        !$acc parallel loop gang vector present(q_wk, qb_wk, q_df, qb_df, pbprime_df) &
+        !$acc parallel loop async(1) default(present) gang vector present(q_wk, qb_wk, q_df, qb_df, pbprime_df) &
         !$acc   private(k, iv) firstprivate(nlayers_l, nvb_l, nvt_l)
         do I1 = 1, npoin_l
             !$acc loop seq
@@ -286,6 +286,8 @@ contains
             end do
         end do
         !$acc end parallel loop
+
+       !$acc wait(1)   ! queue 1 work of this routine done before returning
 
     end subroutine bcl_filter_apply
 

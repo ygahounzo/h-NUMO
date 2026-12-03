@@ -81,6 +81,7 @@ subroutine print_diagnostics_mlswe(G, inp, b, tsp, init, q_mlswe, qb, time, itim
 
    end do
 
+   xm1 = 0.0   ! reported as zero when conservation is not checked
    if (irank == 0 .and. inp%lcheck_conserved) then
 
       do ll = 1, inp%nlayers

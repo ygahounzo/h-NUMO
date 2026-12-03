@@ -26,6 +26,8 @@ module mod_create_rhs_mlswe
 
     public :: layer_mass_rhs, bcl_rhs, bcl_apply_implicit_vertical_viscosity
 
+    logical, private :: bcl_gather_set = .false.   ! bcl%face_gather built (GPU face gather)
+
 contains
 
     subroutine layer_mass_rhs(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, dp_advec, qprime_df)
@@ -61,7 +63,7 @@ contains
         call bcl_create_postcommunicator_continuity(G, inp, b, mf, par, btp, init, ref, mpic, dp_advec)
 
         ! Apply the inverse mass matrix
-        !$acc parallel loop gang vector collapse(2) present(dp_advec, mt%massinv)
+        !$acc parallel loop default(present) gang vector collapse(2) present(dp_advec, mt%massinv)
         do k = 1, inp%nlayers
             do I = 1, G%npoin
                 dp_advec(I,k) = mt%massinv(I) * dp_advec(I,k)
@@ -177,8 +179,8 @@ contains
         npoin_l   = G%npoin
         dt_kv_g   = inp%dt * inp%ad_mlswe * gravity
 
-        !$acc parallel loop gang vector present(q_df, init%alpha_mlswe)      &
-        !$acc   private(dp, cif, lo, di, up, r, hk, hk1, rho, mult, k, ivar)  &
+        !$acc parallel loop default(present) gang vector present(q_df, init%alpha_mlswe) &
+        !$acc   private(dp, cif, lo, di, up, r, hk, hk1, rho, mult, k, ivar)             &
         !$acc   firstprivate(nc_l, nlayers_l, npoin_l, dt_kv_g)
         do I = 1, npoin_l
 
@@ -249,7 +251,7 @@ contains
         call poslimiter(b, G, inp, mt, q_df, init%alpha_mlswe)
         call extract_velocity(G, inp, b, mt, tsp, init, bcl, bcl%uv_df, q_df, qb_df)
 
-        !$acc kernels present(q_df, bcl%uv_df)
+        !$acc kernels default(present) present(q_df, bcl%uv_df)
         do k = 1, inp%nlayers
             do ivar = 1, inp%nvar_bcl-1
                 q_df(ivar+1,:,k) = bcl%uv_df(ivar,:,k) * q_df(1,:,k)
@@ -312,7 +314,7 @@ contains
         !$acc              btp%H_ave, btp%btp_mass_flux_ave, btp%Qu_ave,               &
         !$acc              btp%Qv_ave, btp%tau_bot_ave)
 
-        !$acc kernels present(rhs)
+        !$acc kernels default(present) present(rhs)
         rhs = 0.0
         !$acc end kernels
 
@@ -549,16 +551,16 @@ contains
 
         ! Kernel A: physics at each quad point, stored as coefficients of psi, dpsi/dxi,
         ! dpsi/deta in F_bcl. Pass 1: column sums; pass 2: layer fluxes top to bottom.
-        !$acc parallel loop gang vector collapse(3)                                       &
-        !$acc   private(Iq, ip, n, m, I, k, hi, h_e, h_n, dhdx, dhdy, dhdz, &
-        !$acc           kx, ky, kz, ex, ey, ez, zx, zy, zz, wq, qp, qb, flux, is_dry,    &
-        !$acc           s_ope2, alpha_k, dry_k, c_k, p_k, p_k1, pp_k, pp_k1, H_k, sum_H, &
-        !$acc           dp_k, udp_k, vdp_k, wdp_k, u, v, w,                            &
-        !$acc           sum_udp, sum_vdp, sum_wdp, sum_adp,                            &
-        !$acc           uu_k, vv_k, ww_k, S_uu, S_vv, S_ww, Gc, Gsum, Gzb, gz_k, gz_k1, &
-        !$acc           uu_dp_deficitq, vv_dp_deficitq, ww_dp_deficitq,                 &
-        !$acc           weight, weight_dp, Hq, pbq, temp1, tau_wind_u, tau_wind_v,     &
-        !$acc           tempbot, source_x, source_y, source_z, cfx, cfy, cfz)           &
+        !$acc parallel loop async(1) gang vector collapse(3)                                 &
+        !$acc   private(Iq, ip, n, m, I, k, hi, h_e, h_n, dhdx, dhdy, dhdz,                  &
+        !$acc           kx, ky, kz, ex, ey, ez, zx, zy, zz, wq, qp, qb, flux, is_dry,        &
+        !$acc           s_ope2, alpha_k, dry_k, c_k, p_k, p_k1, pp_k, pp_k1, H_k, sum_H,     &
+        !$acc           dp_k, udp_k, vdp_k, wdp_k, u, v, w,                                  &
+        !$acc           sum_udp, sum_vdp, sum_wdp, sum_adp,                                  &
+        !$acc           uu_k, vv_k, ww_k, S_uu, S_vv, S_ww, Gc, Gsum, Gzb, gz_k, gz_k1,      &
+        !$acc           uu_dp_deficitq, vv_dp_deficitq, ww_dp_deficitq,                      &
+        !$acc           weight, weight_dp, Hq, pbq, temp1, tau_wind_u, tau_wind_v,           &
+        !$acc           tempbot, source_x, source_y, source_z, cfx, cfy, cfz)                &
         !$acc   firstprivate(Pstress_l, Pbstress_l, npts_l, nlayers_l, nglx_l, nqx_l, nqy_l, &
         !$acc                cor_fac_l, ape_l)
         do ie = 1, nelem_l
@@ -811,7 +813,7 @@ contains
         !$acc end parallel loop
 
         ! Kernel B: projection, one thread per (layer, node)
-        !$acc parallel loop gang vector collapse(4)                                       &
+        !$acc parallel loop async(1) gang vector collapse(4)                              &
         !$acc   firstprivate(nelem_l, nlayers_l, nglx_l, nqx_l, nqy_l, ngly_l)            &
         !$acc   private(I, Iq, iqx, iqy, hi, h_e, h_n, r1, r2, r3, r4)
         do k = 1, nlayers_l
@@ -844,6 +846,7 @@ contains
         end do
         !$acc end parallel loop
 
+        !$acc wait(1)   ! queue 1 work of this routine done before returning
         !$acc end data
 
     end subroutine create_rhs_dynamics_volume_bcl_sphere_gpu
@@ -1500,25 +1503,34 @@ contains
         integer :: il, jl, ir, jr, kl, kr, n
         real :: wq, hi, flux_xl, flux_xr, flux_yl, flux_yr, flux_zl, flux_zr, hl, hr
         integer :: ngl_f, nq_f, nlayers_f, nface_f
+        integer :: npoin_f, l, fi, fn, fface, fq
+        real    :: r1, r2, r3, r4, wh
 
         ngl_f     = b%ngl
         nq_f      = b%nq
         nlayers_f = inp%nlayers
         nface_f   = G%nface
         nfq       = nface_f*nq_f
+        npoin_f   = G%npoin
+
+        if (.not. bcl_gather_set) then
+            call bcl_face_gather_setup(G, b, mf, bcl)
+            bcl_gather_set = .true.
+        end if
 
         !$acc data present(G%face, G%face_type,                                                       &
-        !$acc              mf%face_I, mf%normal_vector_q, mf%jac_faceq,                              &
-        !$acc              b%psiq,                                                                     &
+        !$acc              mf%face_I, mf%normal_vector_q, mf%jac_faceq,                               &
+        !$acc              b%psiq,                                                                    &
         !$acc              init%alpha_mlswe, init%zbot_face,                                          &
         !$acc              btp%ope_face_ave, btp%uvb_face_ave, btp%ope2_face_ave,                     &
         !$acc              btp%one_plus_eta_edge_2_ave, btp%H_face_ave,                               &
         !$acc              btp%btp_mass_flux_face_ave, btp%Qu_face_ave, btp%Qv_face_ave,              &
         !$acc              btp%Qw_face_ave,                                                           &
-        !$acc              qprime_df, rhs,                                                   &
-        !$acc              bcl%sf_z, bcl%sf_pep, bcl%sf_pem, bcl%sf_zep, bcl%sf_zem,          &
-        !$acc              bcl%sf_hl, bcl%sf_hr, bcl%sf_mdl, bcl%sf_mdr, bcl%sf_H,            &
-        !$acc              bcl%sf_fdp, bcl%sf_fu, bcl%sf_fv, bcl%sf_fw)
+        !$acc              qprime_df, rhs,                                                            &
+        !$acc              bcl%sf_z, bcl%sf_pep, bcl%sf_pem, bcl%sf_zep, bcl%sf_zem,                  &
+        !$acc              bcl%sf_hl, bcl%sf_hr, bcl%sf_mdl, bcl%sf_mdr, bcl%sf_H,                    &
+        !$acc              bcl%sf_fdp, bcl%sf_fu, bcl%sf_fv, bcl%sf_fw,                               &
+        !$acc              bcl%sf_gl, bcl%sf_gr, bcl%face_gather)
 
         ! One thread per (face, quadrature point)
         !$acc parallel loop gang vector                                 &
@@ -1883,42 +1895,148 @@ contains
                 flux_zl = nxl*bcl%sf_fw(ifq,1,k) + nyl*bcl%sf_fw(ifq,2,k) + nzl*(bcl%sf_fw(ifq,3,k) + hl)
                 flux_zr = nxl*bcl%sf_fw(ifq,1,k) + nyl*bcl%sf_fw(ifq,2,k) + nzl*(bcl%sf_fw(ifq,3,k) + hr)
 
-                !$acc loop seq
-                do n = 1, ngl_f
-                    hi = b%psiq(n,iquad)
-                    I  = mf%face_I(n,1,iface)
-                    !$acc atomic update
-                    rhs(1,I,k) = rhs(1,I,k) - wq*hi*(nxl*bcl%sf_fdp(ifq,1,k) + nyl*bcl%sf_fdp(ifq,2,k) + nzl*bcl%sf_fdp(ifq,3,k))
-                    !$acc atomic update
-                    rhs(2,I,k) = rhs(2,I,k) - wq*hi*flux_xl
-                    !$acc atomic update
-                    rhs(3,I,k) = rhs(3,I,k) - wq*hi*flux_yl
-                    !$acc atomic update
-                    rhs(4,I,k) = rhs(4,I,k) - wq*hi*flux_zl
-                end do
 
-                if(er > 0) then
-                    !$acc loop seq
-                    do n = 1, ngl_f
-                        hi = b%psiq(n,iquad)
-                        I  = mf%face_I(n,2,iface)
-                        !$acc atomic update
-                        rhs(1,I,k) = rhs(1,I,k) + wq*hi*(nxl*bcl%sf_fdp(ifq,1,k) + nyl*bcl%sf_fdp(ifq,2,k) + nzl*bcl%sf_fdp(ifq,3,k))
-                        !$acc atomic update
-                        rhs(2,I,k) = rhs(2,I,k) + wq*hi*flux_xr
-                        !$acc atomic update
-                        rhs(3,I,k) = rhs(3,I,k) + wq*hi*flux_yr
-                        !$acc atomic update
-                        rhs(4,I,k) = rhs(4,I,k) + wq*hi*flux_zr
-                    end do
+                ! Normal fluxes for the node gather below (fixed order, no atomics)
+                bcl%sf_gl(ifq,1,k) = nxl*bcl%sf_fdp(ifq,1,k) + nyl*bcl%sf_fdp(ifq,2,k) + nzl*bcl%sf_fdp(ifq,3,k)
+                bcl%sf_gl(ifq,2,k) = flux_xl
+                bcl%sf_gl(ifq,3,k) = flux_yl
+                bcl%sf_gl(ifq,4,k) = flux_zl
+
+                if (er > 0) then
+                    bcl%sf_gr(ifq,1,k) = bcl%sf_gl(ifq,1,k)
+                    bcl%sf_gr(ifq,2,k) = flux_xr
+                    bcl%sf_gr(ifq,3,k) = flux_yr
+                    bcl%sf_gr(ifq,4,k) = flux_zr
                 end if
             end do
 
         end do  ! ifq
         !$acc end parallel loop
+
+        ! Gather: one thread per (node, layer). Each node adds the quadrature points of its
+        ! xi-face, then of its eta-face, in a fixed order, so the result is reproducible.
+        ! Each term is (wq*hi)*flux as in the former atomic scatter. MPI faces are left to
+        ! create_nbhs_face_bcl_sphere.
+        !$acc parallel loop gang vector collapse(2) private(l, fi, fn, fface, fq, ifq, wh, r1, r2, r3, r4)
+        do k = 1, nlayers_f
+            do I = 1, npoin_f
+
+                if (bcl%face_gather(1,I) == 0 .and. bcl%face_gather(2,I) == 0) cycle
+
+                r1 = rhs(1,I,k)
+                r2 = rhs(2,I,k)
+                r3 = rhs(3,I,k)
+                r4 = rhs(4,I,k)
+
+                ! Slot 1: xi-face, slot 2: eta-face
+                !$acc loop seq unroll(1)
+                do l = 1, 2
+
+                    fi = bcl%face_gather(l,I)
+                    if (fi == 0) cycle
+
+                    fn    = mod(abs(fi) - 1, ngl_f) + 1      ! face node
+                    fface = (abs(fi) - 1)/ngl_f + 1          ! face
+
+                    if (fi < 0) then
+
+                        ! Left side: subtract
+                        !$acc loop seq unroll(1)
+                        do fq = 1, nq_f
+                            ifq = fq + (fface - 1)*nq_f
+                            wh  = mf%jac_faceq(fq,1,fface)*b%psiq(fn,fq)
+
+                            r1 = r1 - wh*bcl%sf_gl(ifq,1,k)
+                            r2 = r2 - wh*bcl%sf_gl(ifq,2,k)
+                            r3 = r3 - wh*bcl%sf_gl(ifq,3,k)
+                            r4 = r4 - wh*bcl%sf_gl(ifq,4,k)
+                        end do
+
+                    else
+
+                        ! Right side: add
+                        !$acc loop seq unroll(1)
+                        do fq = 1, nq_f
+                            ifq = fq + (fface - 1)*nq_f
+                            wh  = mf%jac_faceq(fq,1,fface)*b%psiq(fn,fq)
+
+                            r1 = r1 + wh*bcl%sf_gr(ifq,1,k)
+                            r2 = r2 + wh*bcl%sf_gr(ifq,2,k)
+                            r3 = r3 + wh*bcl%sf_gr(ifq,3,k)
+                            r4 = r4 + wh*bcl%sf_gr(ifq,4,k)
+                        end do
+
+                    end if
+
+                end do
+
+                rhs(1,I,k) = r1
+                rhs(2,I,k) = r2
+                rhs(3,I,k) = r3
+                rhs(4,I,k) = r4
+
+            end do
+        end do
+        !$acc end parallel loop
+
         !$acc end data
 
     end subroutine Apply_bcl_fluxes_sphere_gpu
+
+    subroutine bcl_face_gather_setup(G, b, mf, bcl)
+
+        ! Node table for the baroclinic face gather (set once): for each node, the face node
+        ! index n + ngl*(iface-1) of its xi-face (slot 1: local faces 5, 6) and eta-face
+        ! (slot 2: local faces 3, 4); negative on the left side, 0 if none. Same node map
+        ! (mf%face_I) as the face kernel; MPI faces (face_type 2) left out.
+
+        implicit none
+
+        type(grid),    intent(in)    :: G
+        type(basis),   intent(in)    :: b
+        type(face_CS), intent(in)    :: mf
+        type(bcl_CS),  intent(inout) :: bcl
+
+        integer :: iface, n, I, slot, lface, idx
+
+        bcl%face_gather = 0
+
+        do iface = 1, G%nface
+
+            if (G%face_type(iface) == 2) cycle
+
+            do n = 1, b%ngl
+
+                idx = n + b%ngl*(iface - 1)
+
+                ! Left element
+                lface = G%face(5,iface)
+                slot  = 2
+                if (lface == 5 .or. lface == 6) slot = 1
+
+                I = mf%face_I(n,1,iface)
+                if (bcl%face_gather(slot,I) /= 0) stop '** bcl_face_gather_setup: node set twice'
+                bcl%face_gather(slot,I) = -idx
+
+                ! Right element
+                if (G%face(8,iface) > 0) then
+
+                    lface = G%face(6,iface)
+                    slot  = 2
+                    if (lface == 5 .or. lface == 6) slot = 1
+
+                    I = mf%face_I(n,2,iface)
+                    if (bcl%face_gather(slot,I) /= 0) stop '** bcl_face_gather_setup: node set twice'
+                    bcl%face_gather(slot,I) = idx
+
+                end if
+
+            end do
+        end do
+
+        !$acc update device(bcl%face_gather)
+
+    end subroutine bcl_face_gather_setup
 
     subroutine Apply_bcl_fluxes_sphere_cpu(G, inp, b, mf, btp, bcl, init, rhs, qprime_df)
 
@@ -2347,7 +2465,7 @@ contains
         !$acc               qprime_df, dp_advec, btp%ope_ave, btp%uvb_ave,         &
         !$acc               btp%btp_mass_flux_ave)
 
-        !$acc kernels present(dp_advec)
+        !$acc kernels default(present) present(dp_advec)
         dp_advec = 0.0
         !$acc end kernels
 
@@ -2617,7 +2735,7 @@ contains
         !$acc               tsp%wjac, qprime_df, dp_advec, init%alpha_mlswe,       &
         !$acc               btp%ope_ave, btp%uvb_ave, btp%btp_mass_flux_ave)
 
-        !$acc kernels present(dp_advec)
+        !$acc kernels default(present) present(dp_advec)
         dp_advec = 0.0
         !$acc end kernels
 

@@ -265,13 +265,13 @@ contains
       end do
 
       ! Part 1: velocity blending per element
-      !$acc parallel loop gang vector &
-      !$acc    present(G%intma, b%wglx, b%wgly, mt%jac, q_df, uv_df, &
-      !$acc            init%pbprime_df, init%alpha_mlswe,           &
-      !$acc            bcl%ev_dp, bcl%ev_mdp, bcl%ev_max,            &
-      !$acc            bcl%ev_bc, bcl%ev_ctd, bcl%ev_r) &
+      !$acc parallel loop async(1) default(present) gang vector                 &
+      !$acc    present(G%intma, b%wglx, b%wgly, mt%jac, q_df, uv_df,            &
+      !$acc            init%pbprime_df, init%alpha_mlswe,                       &
+      !$acc            bcl%ev_dp, bcl%ev_mdp, bcl%ev_max,                       &
+      !$acc            bcl%ev_bc, bcl%ev_ctd, bcl%ev_r)                         &
       !$acc    firstprivate(nlayers_l, nglx_l, ngly_l, nc, use_pbprime_scaling) &
-      !$acc    private(wsum, wjac, mult, pbprime_avg, I, k, m, n, ic, &
+      !$acc    private(wsum, wjac, mult, pbprime_avg, I, k, m, n, ic,           &
       !$acc            wk, ak, cut1, cut2, rng)
       do e = 1, nelem_l
 
@@ -395,9 +395,9 @@ contains
 
 
       ! Part 2: barotropic consistency correction per node (dry layers skipped)
-      !$acc parallel loop gang vector collapse(3) &
-      !$acc    present(G%intma, uv_df, q_df, qb_df, bcl%dry_flg) &
-      !$acc    firstprivate(nlayers_l, nglx_l, ngly_l, nc, btp_threshold) &
+      !$acc parallel loop async(1) default(present) gang vector collapse(3) &
+      !$acc    present(G%intma, uv_df, q_df, qb_df, bcl%dry_flg)            &
+      !$acc    firstprivate(nlayers_l, nglx_l, ngly_l, nc, btp_threshold)   &
       !$acc    private(bar, I, k)
       do e = 1, nelem_l
         do m = 1, ngly_l
@@ -426,6 +426,8 @@ contains
         end do
       end do
       !$acc end parallel loop
+
+       !$acc wait(1)   ! queue 1 work of this routine done before returning
 
     end subroutine extract_velocity_gpu
 
@@ -654,16 +656,16 @@ contains
 
       !$acc data create(uv_df)
 
-      !$acc kernels present(qprime_df)
+      !$acc kernels async(1) default(present) present(qprime_df)
       qprime_df = 0.0
       !$acc end kernels
 
       call extract_velocity(G, inp, b, mt, tsp, init, bcl, uv_df, q_df, qb_df)
 
       ! One thread per (element, node); dry layers stay zero
-      !$acc parallel loop gang vector collapse(3) &
+      !$acc parallel loop async(1) default(present) gang vector collapse(3)                  &
       !$acc    present(G%intma, qprime_df, q_df, qb_df, uv_df, init%pbprime_df, bcl%dry_flg) &
-      !$acc    firstprivate(nelem_l, nlayers_l, nglx_l, ngly_l, nc, btp_threshold) &
+      !$acc    firstprivate(nelem_l, nlayers_l, nglx_l, ngly_l, nc, btp_threshold)           &
       !$acc    private(I, k, ope, vb1, vb2, vb3)
       do e = 1, nelem_l
         do m = 1, ngly_l
@@ -705,6 +707,7 @@ contains
       end do
       !$acc end parallel loop
 
+      !$acc wait(1)   ! queue 1 work of this routine done before returning
       !$acc end data
 
     end subroutine extract_qprime_df_face_gpu
@@ -813,7 +816,7 @@ contains
 
         ! Sphere: remove the radial momentum
         if (has_w) then
-            !$acc parallel loop gang collapse(2) &
+            !$acc parallel loop async(1) default(present) gang collapse(2) &
             !$acc    present(init%kvector, q) private(nx, ny, nz, upnl_k)
             do k = 1, nlayers_l
                 do I = 1, G%npoin
@@ -832,9 +835,9 @@ contains
         ! Wall faces
         !$acc data copy(q)
 
-        !$acc parallel loop gang &
+        !$acc parallel loop async(1) default(present) gang               &
         !$acc    present(G%face, G%intma, mf%imapl, mf%normal_vector, q) &
-        !$acc    firstprivate(nface_l, ngl_l, nlayers_l, nc) &
+        !$acc    firstprivate(nface_l, ngl_l, nlayers_l, nc)             &
         !$acc    private(il, jl, kl, el, er, I, nvec, upnl_k)
         do iface = 1, nface_l
 
@@ -885,11 +888,12 @@ contains
         end do
         !$acc end parallel loop
 
+        !$acc wait(1)   ! queue 1 work of this routine done before returning
         !$acc end data
 
         ! Solid body rotation: momentum direction from the initial wind field
         if (has_w .and. trim(inp%test_case) == 'solid_body') then
-            !$acc parallel loop gang collapse(2) present(q, init%q_df)
+            !$acc parallel loop default(present) gang collapse(2) present(q, init%q_df)
             do k = 1, nlayers_l
                 do I = 1, G%npoin
                     q(2,I,k) = (init%q_df(2,I,k)/init%q_df(1,I,k)) * q(1,I,k)

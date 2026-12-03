@@ -80,6 +80,9 @@ module mod_variables
       real, dimension(:),       allocatable :: etacor_src_df       ! (npoin) eta_cor BTP mass source, before M^-1
       real, dimension(:,:),     allocatable :: flux_match_df       ! (3,npoin) sphere flux match: scaled J grad(xi,eta,zeta).F
       real, dimension(:,:),     allocatable :: flux_match_face_df  ! (ngl,nface) sphere flux match: scaled J_f n.F*
+      real, dimension(:,:,:),   allocatable :: colloc_face_flux_df ! (4,ngl,nface) collocated face flux (mass, u, v, w) x J_f
+      integer, dimension(:,:),  allocatable :: colloc_gather_df    ! (2,npoin) GPU: signed face-point index of the node's
+                                                                   ! xi-face (1) and eta-face (2); <0 left side, 0 none
       ! Split-form (well-balanced) pressure: interface pressures A_2..A_{L+1} and beta_m/2
       real, dimension(:,:),     allocatable :: bcl_pprime_df        ! (nlayers,npoin) A_2..A_{L+1}
       real, dimension(:),       allocatable :: bcl_dalpha           ! (nlayers) beta_m/2 = (alpha_k - alpha_{k+1})/2
@@ -165,6 +168,11 @@ module mod_variables
       real, dimension(:,:,:), allocatable :: sf_z, sf_mdl, sf_mdr, sf_H
       real, dimension(:,:,:), allocatable :: sf_fdp, sf_fu, sf_fv, sf_fw
       real, dimension(:,:),   allocatable :: sf_pep, sf_pem, sf_zep, sf_zem, sf_hl, sf_hr
+      ! Face fluxes for the fixed-order RHS gather (no atomics): sf_gl/sf_gr (ifq,eq,k)
+      ! normal mass, u, v, w flux, left/right side; face_gather (2,npoin) signed face
+      ! node index n + ngl*(iface-1) of the node's xi-face (1) and eta-face (2), <0 left
+      real, dimension(:,:,:), allocatable :: sf_gl, sf_gr
+      integer, dimension(:,:), allocatable :: face_gather
 
    end type bcl_CS
 
@@ -221,7 +229,7 @@ contains
             btp%Qv_face_ave_df, btp%Qw_face_ave_df, btp%ope_face_ave_df,                    &
             btp%ope2_face_ave_df, btp%one_plus_eta_edge_2_ave_df, btp%uvb_face_ave_df,      &
             btp%bcl_pprime_df, btp%bcl_dalpha, btp%bcl_pprime_face_df,                       &
-            btp%flux_match_df, btp%flux_match_face_df,                                      &
+            btp%flux_match_df, btp%flux_match_face_df, btp%colloc_face_flux_df, btp%colloc_gather_df, &
             btp%colloc_flux_df, btp%ope_pp_df, btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n)
       end if
 
@@ -322,19 +330,23 @@ contains
             btp%flux_match_df(3,G%npoin), btp%flux_match_face_df(b%ngl,G%nface),       &
             btp%bcl_pprime_df(inp%nlayers,G%npoin), btp%bcl_dalpha(inp%nlayers),       &
             btp%bcl_pprime_face_df(inp%nlayers,2,b%ngl,G%nface),                       &
+            btp%colloc_face_flux_df(4,b%ngl,G%nface),                                  &
             stat=stat)
          btp%flux_match_df = 0.0
          btp%flux_match_face_df = 0.0
          btp%bcl_pprime_face_df = 0.0
+         btp%colloc_face_flux_df = 0.0
          if (stat /= 0) stop "** Not Enough Memory – mod_allocate_mlswe (btp collocation)"
 
          ! Work arrays of the GPU volume kernel (one node otherwise)
          if (inp%lgpu_kernels) then
             allocate(btp%colloc_flux_df(3,4,G%npoin), btp%ope_pp_df(inp%nlayers,G%npoin))
+            allocate(btp%colloc_gather_df(2,G%npoin))
             allocate(btp%colloc_jac_df(3,2,G%npoin), btp%colloc_h_e(b%nglx,b%nglx), &
                      btp%colloc_h_n(b%ngly,b%ngly))
          else
             allocate(btp%colloc_flux_df(3,4,1), btp%ope_pp_df(1,1))
+            allocate(btp%colloc_gather_df(2,1))
             allocate(btp%colloc_jac_df(3,2,1), btp%colloc_h_e(1,1), btp%colloc_h_n(1,1))
          end if
       end if
@@ -395,7 +407,7 @@ contains
                bcl%sf_z, bcl%sf_mdl, bcl%sf_mdr, bcl%sf_H,                    &
                bcl%sf_fdp, bcl%sf_fu, bcl%sf_fv, bcl%sf_fw,                   &
                bcl%sf_pep, bcl%sf_pem, bcl%sf_zep, bcl%sf_zem,                &
-               bcl%sf_hl, bcl%sf_hr)
+               bcl%sf_hl, bcl%sf_hr, bcl%sf_gl, bcl%sf_gr, bcl%face_gather)
          end if
          allocate(                                                               &
             btp%F_vol(G%npoin_q,4,3),                                        &
@@ -413,6 +425,8 @@ contains
             bcl%sf_H(b%nq*G%nface,2,inp%nlayers),                                   &
             bcl%sf_fdp(b%nq*G%nface,3,inp%nlayers), bcl%sf_fu(b%nq*G%nface,3,inp%nlayers),  &
             bcl%sf_fv(b%nq*G%nface,3,inp%nlayers),  bcl%sf_fw(b%nq*G%nface,3,inp%nlayers),  &
+            bcl%sf_gl(b%nq*G%nface,4,inp%nlayers),  bcl%sf_gr(b%nq*G%nface,4,inp%nlayers),  &
+            bcl%face_gather(2,G%npoin),                                             &
             stat=stat)
          if (stat /= 0) stop "** Not Enough Memory – mod_allocate_mlswe (GPU work arrays)"
       end if
