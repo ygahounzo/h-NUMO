@@ -55,9 +55,12 @@ contains
       real,                                               intent(in)    :: dt_btp_in
 
       integer :: mstep, ik, I, iv, nvarb_f
-      real    :: N_inv, a0, a1, a2, dtt, visc_term, inv_qb1, wst_l
+      real    :: N_inv, a0, a1, a2, dtt, inv_qb1, wst_l, qnew, rhs_k, nx, ny, nz, unl
+      logical :: use_q0, use_q2, use_visc, has_w
 
-      nvarb_f = inp%nvar_btp
+      nvarb_f  = inp%nvar_btp
+      use_visc = (inp%method_visc > 0)
+      has_w    = (inp%nvar_btp == 5)   ! sphere: w carried
 
       ! Device work runs on async queue 1; the host waits only before MPI sends,
       ! the viscosity and at the end
@@ -120,10 +123,16 @@ contains
                                          btp%rhs_btp_visc, qb_df)
             end if
 
+            ! Terms with a zero coefficient (a0, a2) or no viscosity are not read
+            use_q0 = (a0 /= 0.0)
+            use_q2 = (a2 /= 0.0)
+
             !$acc parallel loop async(1) present(btp%qb0_df, btp%qb2_df, btp%rhs_btp_visc,        &
             !$acc                        btp%ope2_ave_df, btp%uvb_ave_df, btp%rhs_btp,   &
-            !$acc                        init%pbprime_df, mt%massinv, qb_df)             &
-            !$acc    private(iv, visc_term, inv_qb1) firstprivate(a0, a1, a2, dtt, nvarb_f, wst_l)
+            !$acc                        btp%etacor_src_df, init%pbprime_df, init%kvector, &
+            !$acc                        mt%massinv, qb_df)                              &
+            !$acc    private(iv, qnew, rhs_k, inv_qb1, nx, ny, nz, unl)                  &
+            !$acc    firstprivate(a0, a1, a2, dtt, nvarb_f, wst_l, use_q0, use_q2, use_visc, has_w)
             do I = 1, G%npoin
                btp%ope2_ave_df(I) = btp%ope2_ave_df(I) + wst_l*(1.0 + qb_df(2,I)/init%pbprime_df(I))**2
 
@@ -131,15 +140,38 @@ contains
                inv_qb1 = 1.0 / qb_df(1,I)
                !$acc loop seq
                do iv = 3, nvarb_f
+
                   btp%uvb_ave_df(iv-2,I) = btp%uvb_ave_df(iv-2,I) + wst_l*(qb_df(iv,I) * inv_qb1)
-                  visc_term = btp%rhs_btp_visc(iv-2,I)
-                  qb_df(iv,I) = a0*btp%qb0_df(iv,I) + a1*qb_df(iv,I) + a2*btp%qb2_df(iv,I) &
-                               + dtt * (mt%massinv(I) * (btp%rhs_btp(iv-1,I) + visc_term))
+                  rhs_k = btp%rhs_btp(iv-1,I)
+
+                  if (use_visc) rhs_k = rhs_k + btp%rhs_btp_visc(iv-2,I)
+                  qnew = a1*qb_df(iv,I)
+
+                  if (use_q0) qnew = a0*btp%qb0_df(iv,I) + qnew
+                  if (use_q2) qnew = qnew + a2*btp%qb2_df(iv,I)
+
+                  qb_df(iv,I) = qnew + dtt * (mt%massinv(I) * rhs_k)
                end do
 
-               qb_df(2,I) = a0*btp%qb0_df(2,I) + a1*qb_df(2,I) + a2*btp%qb2_df(2,I) &
-                            + dtt * (mt%massinv(I) * btp%rhs_btp(1,I))
+               ! Mass, with the eta_cor source (zero without collocation)
+               qnew = a1*qb_df(2,I)
+
+               if (use_q0) qnew = a0*btp%qb0_df(2,I) + qnew
+               if (use_q2) qnew = qnew + a2*btp%qb2_df(2,I)
+
+               qb_df(2,I) = qnew + dtt * (mt%massinv(I) * (btp%rhs_btp(1,I) + btp%etacor_src_df(I)))
                qb_df(1,I) = qb_df(2,I) + init%pbprime_df(I)
+
+               ! Sphere: remove the radial momentum
+               if (has_w) then
+                  nx  = init%kvector(1,I)
+                  ny  = init%kvector(2,I)
+                  nz  = init%kvector(3,I)
+                  unl = qb_df(3,I)*nx + qb_df(4,I)*ny + qb_df(5,I)*nz
+                  qb_df(3,I) = qb_df(3,I) - unl*nx
+                  qb_df(4,I) = qb_df(4,I) - unl*ny
+                  qb_df(5,I) = qb_df(5,I) - unl*nz
+               end if
             end do
             !$acc end parallel loop
 

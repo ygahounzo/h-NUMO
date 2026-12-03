@@ -212,6 +212,7 @@ contains
             btp%bcl_H,              btp%bcl_flux,  btp%bcl_btp_flux,    &
             btp%pbq)
       end if
+      if (allocated(btp%etacor_src_df)) deallocate(btp%etacor_src_df)
       if (allocated(btp%bcl_H_df)) then
          deallocate(btp%bcl_H_df, btp%bcl_flux_df, btp%bcl_btp_flux_df,                     &
             btp%Qu_ave_df, btp%Qv_ave_df, btp%Qw_ave_df, btp%tau_bot_ave_df,  &
@@ -219,7 +220,7 @@ contains
             btp%btp_mass_flux_face_ave_df, btp%Qu_face_ave_df,           &
             btp%Qv_face_ave_df, btp%Qw_face_ave_df, btp%ope_face_ave_df,                    &
             btp%ope2_face_ave_df, btp%one_plus_eta_edge_2_ave_df, btp%uvb_face_ave_df,      &
-            btp%etacor_src_df, btp%bcl_pprime_df, btp%bcl_dalpha, btp%bcl_pprime_face_df,    &
+            btp%bcl_pprime_df, btp%bcl_dalpha, btp%bcl_pprime_face_df,                       &
             btp%flux_match_df, btp%flux_match_face_df,                                      &
             btp%colloc_flux_df, btp%ope_pp_df, btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n)
       end if
@@ -318,12 +319,10 @@ contains
             btp%ope_face_ave_df(2,b%ngl,G%nface), btp%ope2_face_ave_df(2,b%ngl,G%nface), &
             btp%one_plus_eta_edge_2_ave_df(b%ngl,G%nface),                             &
             btp%uvb_face_ave_df(inp%nvar_btp-2,2,b%ngl,G%nface),                       &
-            btp%etacor_src_df(G%npoin),                                                &
             btp%flux_match_df(3,G%npoin), btp%flux_match_face_df(b%ngl,G%nface),       &
             btp%bcl_pprime_df(inp%nlayers,G%npoin), btp%bcl_dalpha(inp%nlayers),       &
             btp%bcl_pprime_face_df(inp%nlayers,2,b%ngl,G%nface),                       &
             stat=stat)
-         btp%etacor_src_df = 0.0
          btp%flux_match_df = 0.0
          btp%flux_match_face_df = 0.0
          btp%bcl_pprime_face_df = 0.0
@@ -339,6 +338,10 @@ contains
             allocate(btp%colloc_jac_df(3,2,1), btp%colloc_h_e(1,1), btp%colloc_h_n(1,1))
          end if
       end if
+
+      ! eta_cor mass source, added in the SSPRK update (zero without collocation)
+      allocate(btp%etacor_src_df(G%npoin))
+      btp%etacor_src_df = 0.0
 
       ! =========================================================
       !  bcl_CS

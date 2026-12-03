@@ -14,6 +14,9 @@ module mod_barotropic_terms
                 btp_mom_boundary_df, &
                 btp_bcl_coeffs_qdf
 
+    logical :: wall_set  = .false.   ! wall faces counted
+    logical :: has_walls = .false.   ! mesh has wall faces (er = -4 or -2)
+
     contains
 
     subroutine btp_mom_boundary_df(G, b, mf, init, inp, qb)
@@ -40,70 +43,64 @@ module mod_barotropic_terms
 
         has_w = (inp%nvar_btp == 5) ! sphere: w carried
 
-        ! Sphere: remove the radial momentum
-        if (has_w) then
-            !$acc parallel loop async(1) present(init%kvector, qb) private(nx, ny, nz, unl)
-            do I = 1, G%npoin
-                nx  = init%kvector(1,I)
-                ny  = init%kvector(2,I)
-                nz  = init%kvector(3,I)
-                unl = qb(3,I)*nx + qb(4,I)*ny + qb(5,I)*nz
-                qb(3,I) = qb(3,I) - unl*nx
-                qb(4,I) = qb(4,I) - unl*ny
-                qb(5,I) = qb(5,I) - unl*nz
+        ! Wall faces of the mesh, counted once (the sphere has none)
+        if (.not. wall_set) then
+            has_walls = any(G%face(8,1:G%nface) == -4 .or. G%face(8,1:G%nface) == -2)
+            wall_set  = .true.
+        end if
+
+        ! Walls (the radial momentum on the sphere is removed in the SSPRK update)
+        if (has_walls) then
+            !$acc parallel loop async(1) present(G%face, G%intma, mf%imapl, mf%normal_vector, qb) &
+            !$acc    private(il, jl, kl, el, er, I, nx, ny, nz, unl) firstprivate(has_w)
+            do iface = 1, G%nface
+
+                el = G%face(7,iface)
+                er = G%face(8,iface)
+
+                if (er == -4) then
+                    !$acc loop seq
+                    do n = 1, b%ngl
+                        il = mf%imapl(1,n,1,iface)
+                        jl = mf%imapl(2,n,1,iface)
+                        kl = mf%imapl(3,n,1,iface)
+                        I  = G%intma(il,jl,kl,el)
+                        nx = mf%normal_vector(1,n,1,iface)
+                        ny = mf%normal_vector(2,n,1,iface)
+                        nz = 0.0
+                        if (has_w) nz = mf%normal_vector(3,n,1,iface)
+                        unl = qb(3,I)*nx + qb(4,I)*ny
+                        if (has_w) unl = unl + qb(5,I)*nz
+                        !$acc atomic update
+                        qb(3,I) = qb(3,I) - unl*nx
+                        !$acc atomic update
+                        qb(4,I) = qb(4,I) - unl*ny
+                        if (has_w) then
+                            !$acc atomic update
+                            qb(5,I) = qb(5,I) - unl*nz
+                        end if
+                    end do
+
+                elseif (er == -2) then
+                    !$acc loop seq
+                    do n = 1, b%ngl
+                        il = mf%imapl(1,n,1,iface)
+                        jl = mf%imapl(2,n,1,iface)
+                        kl = mf%imapl(3,n,1,iface)
+                        I  = G%intma(il,jl,kl,el)
+                        !$acc atomic write
+                        qb(3,I) = 0.0
+                        !$acc atomic write
+                        qb(4,I) = 0.0
+                        if (has_w) then
+                            !$acc atomic write
+                            qb(5,I) = 0.0
+                        end if
+                    end do
+                end if
             end do
             !$acc end parallel loop
         end if
-
-        !$acc parallel loop async(1) present(G%face, G%intma, mf%imapl, mf%normal_vector, qb) &
-        !$acc    private(il, jl, kl, el, er, I, nx, ny, nz, unl) firstprivate(has_w)
-        do iface = 1, G%nface
-
-            el = G%face(7,iface)
-            er = G%face(8,iface)
-
-            if (er == -4) then
-                !$acc loop seq
-                do n = 1, b%ngl
-                    il = mf%imapl(1,n,1,iface)
-                    jl = mf%imapl(2,n,1,iface)
-                    kl = mf%imapl(3,n,1,iface)
-                    I  = G%intma(il,jl,kl,el)
-                    nx = mf%normal_vector(1,n,1,iface)
-                    ny = mf%normal_vector(2,n,1,iface)
-                    nz = 0.0
-                    if (has_w) nz = mf%normal_vector(3,n,1,iface)
-                    unl = qb(3,I)*nx + qb(4,I)*ny
-                    if (has_w) unl = unl + qb(5,I)*nz
-                    !$acc atomic update
-                    qb(3,I) = qb(3,I) - unl*nx
-                    !$acc atomic update
-                    qb(4,I) = qb(4,I) - unl*ny
-                    if (has_w) then
-                        !$acc atomic update
-                        qb(5,I) = qb(5,I) - unl*nz
-                    end if
-                end do
-
-            elseif (er == -2) then
-                !$acc loop seq
-                do n = 1, b%ngl
-                    il = mf%imapl(1,n,1,iface)
-                    jl = mf%imapl(2,n,1,iface)
-                    kl = mf%imapl(3,n,1,iface)
-                    I  = G%intma(il,jl,kl,el)
-                    !$acc atomic write
-                    qb(3,I) = 0.0
-                    !$acc atomic write
-                    qb(4,I) = 0.0
-                    if (has_w) then
-                        !$acc atomic write
-                        qb(5,I) = 0.0
-                    end if
-                end do
-            end if
-        end do
-        !$acc end parallel loop
 
         ! Solid body rotation: momentum direction from the initial wind field
         if (has_w .and. trim(inp%test_case) == 'solid_body') then
