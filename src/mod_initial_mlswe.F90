@@ -435,11 +435,11 @@ module mod_initial_mlswe
         !
         ! DG elements own their nodes exclusively -- no cross-element races on q.
         !$acc data create(T)
-        !$acc parallel loop gang &
-        !$acc    copyin(threshold_k) &
-        !$acc    present(G%intma, b%psiqx, b%psiqy, mt%jac, q, T) &
+        !$acc parallel loop default(present) gang                                                               &
+        !$acc    copyin(threshold_k)                                                                            &
+        !$acc    present(G%intma, b%psiqx, b%psiqy, mt%jac, q, T)                                               &
         !$acc    firstprivate(nelem_l, nlayers_l, nglx_l, ngly_l, nglz_l, nqx_l, nqy_l, nvar_l, npoin_l, has_w) &
-        !$acc    private(pmin, pavg, uavg, vavg, wavg, wsum, wjac, threshold, theta, denom, &
+        !$acc    private(pmin, pavg, uavg, vavg, wavg, wsum, wjac, threshold, theta, denom,                     &
         !$acc            d1, d2, d3, d4, hn, I, k, kc, n, m, ipass, has_nan_e, iq, jq, s)
         do e = 1, nelem_l
             !$acc loop seq
@@ -611,9 +611,9 @@ module mod_initial_mlswe
       dry_cutoff_l = real(inp%dry_cutoff)
 
       ! One gang per (element, layer) pair; inner ip loop is sequential.
-      !$acc parallel loop gang collapse(2) &
+      !$acc parallel loop default(present) gang collapse(2)            &
       !$acc    present(tsp%indexq_e, tsp%indexq, q_df, alpha, dry_flg) &
-      !$acc    firstprivate(nelem_l, nlayers_l, npts_l, dry_cutoff_l) &
+      !$acc    firstprivate(nelem_l, nlayers_l, npts_l, dry_cutoff_l)  &
       !$acc    private(any_wet, any_dry, dp_node, threshold, Iq, I)
       do ie = 1, nelem_l
         do k = 1, nlayers_l
@@ -672,7 +672,7 @@ module mod_initial_mlswe
 
         ! .not.(dp >= 0) is true for both negative and NaN dp.
         nbad = 0
-        !$acc parallel loop gang vector collapse(2) present(q) &
+        !$acc parallel loop default(present) gang vector collapse(2) present(q) &
         !$acc    firstprivate(npoin_l, nlayers_l) reduction(+:nbad)
         do k = 1, nlayers_l
             do I = 1, npoin_l
@@ -771,7 +771,7 @@ module mod_initial_mlswe
         ! Callers may have queued work on async queue 1 (barotropic sub-step).
         !$acc wait(1)
         nbad = 0
-        !$acc parallel loop gang vector present(qb) &
+        !$acc parallel loop default(present) gang vector present(qb) &
         !$acc    firstprivate(npoin_l) reduction(+:nbad)
         do I = 1, npoin_l
             if (.not. (qb(1,I) >= 0.0)) nbad = nbad + 1

@@ -190,6 +190,10 @@ contains
             if(irank == 0) print *, ' Done Reading: ', trim(fnp)
         end if
 
+        ! Set even when unused: passed to print_diagnostics_mlswe below
+        unit0 = -1
+        mass_conserv0_g = 0.0
+
         if(inp%lcheck_conserved) then
 
             if (.not. inp%dump_data) then
@@ -228,6 +232,9 @@ contains
 
         call openacc_initialize(par)
         call openacc_enter_data(G, b, mf, btp, bcl, init, tsp, mt, par, ref)
+        ! Kernels read inp scalars (e.g. dry_cutoff); keep one device copy so each
+        ! launch does not upload and free it. inp is not modified after initialization.
+        !$acc enter data copyin(inp)
 
         ! Optional modal filter (ifilter > 0); reference = current state.
         call bcl_filter_init(G, b, inp, mt, bcl%q_df, btp%qb_df)
@@ -351,7 +358,7 @@ contains
 
         time2 = wtime()
 
-        close(unit0)
+        if (inp%lcheck_conserved) close(unit0)
 
         idone = 1
 

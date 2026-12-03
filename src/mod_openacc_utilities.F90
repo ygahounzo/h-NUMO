@@ -18,7 +18,10 @@ module mod_openacc_utilities
    logical :: is_openacc_initialized = .false.
 
    public :: numgpu, igpu
-   public :: openacc_initialize, openacc_enter_data
+   public :: openacc_initialize, openacc_enter_data, acc_scale_slice
+
+   ! Chunks per array for acc_scale_slice (gangs per array)
+   integer, parameter, public :: acc_nchunk = 64
 
 contains
 
@@ -174,7 +177,8 @@ contains
          !$acc                   btp%bcl_pprime_df, btp%bcl_dalpha,                           &
          !$acc                   btp%colloc_flux_df, btp%ope_pp_df,                            &
          !$acc                   btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n)
-         !$acc enter data copyin(btp%bcl_pprime_face_df, btp%flux_match_df, btp%flux_match_face_df)
+         !$acc enter data copyin(btp%bcl_pprime_face_df, btp%flux_match_df, btp%flux_match_face_df, &
+         !$acc                   btp%colloc_face_flux_df, btp%colloc_gather_df)
       end if
       !$acc enter data copyin(btp%etacor_src_df)
 
@@ -191,10 +195,10 @@ contains
       !$acc enter data create(bcl%F_bcl)
       !$acc enter data create(bcl%ev_dp, bcl%ev_max, bcl%ev_bc,                 &
       !$acc                   bcl%ev_ctd, bcl%ev_mdp, bcl%ev_r)
-      !$acc enter data create(bcl%sf_z, bcl%sf_pep, bcl%sf_pem, bcl%sf_zep,    &
+      !$acc enter data create(bcl%sf_z, bcl%sf_pep, bcl%sf_pem, bcl%sf_zep,     &
       !$acc                   bcl%sf_zem, bcl%sf_hl, bcl%sf_hr, bcl%sf_mdl,     &
-      !$acc                   bcl%sf_mdr, bcl%sf_H, bcl%sf_fdp, bcl%sf_fu,       &
-      !$acc                   bcl%sf_fv, bcl%sf_fw)
+      !$acc                   bcl%sf_mdr, bcl%sf_H, bcl%sf_fdp, bcl%sf_fu,      &
+      !$acc                   bcl%sf_fv, bcl%sf_fw, bcl%sf_gl, bcl%sf_gr, bcl%face_gather)
       ! dry_flg is written first by find_dry_elements (not host-initialized) --
       ! create, not copyin, matching nu_smag/rhs_bcl above.
       !$acc enter data create(bcl%dry_flg)
@@ -228,5 +232,37 @@ contains
       !$acc wait
 
    end subroutine openacc_enter_data
+
+   ! =========================================================================
+   subroutine acc_scale_slice(a, n, s, ic, nc)
+      ! =========================================================================
+      !  a(lo:hi) = s * a(lo:hi) (s = 0: set to zero) for chunk ic of nc.
+      !  Called from one gang per (array, chunk) so that a block of arrays of
+      !  any shape is zeroed or scaled in a single kernel launch instead of
+      !  one launch per array statement.
+      ! =========================================================================
+      !$acc routine vector
+      integer, value :: n, ic, nc
+      real,    value :: s
+      real           :: a(n)
+      integer :: i, lo, hi, chunk
+
+      chunk = (n + nc - 1) / nc
+      lo    = (ic - 1) * chunk + 1
+      hi    = min(n, ic * chunk)
+
+      if (s == 0.0) then
+         !$acc loop vector
+         do i = lo, hi
+            a(i) = 0.0
+         end do
+      else
+         !$acc loop vector
+         do i = lo, hi
+            a(i) = s * a(i)
+         end do
+      end if
+
+   end subroutine acc_scale_slice
 
 end module mod_openacc_utilities
