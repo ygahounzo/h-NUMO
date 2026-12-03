@@ -48,7 +48,7 @@ contains
         real, dimension(G%npoin, inp%nlayers),    intent(out) :: dp_advec
         real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(in)  :: qprime_df
 
-        integer :: k
+        integer :: k, I
 
         call bcl_create_precommunicator(G, inp, b, mf, par, ref, mpic, qprime_df)
         if (is_sphere_geometry(inp%geometry_type)) then
@@ -60,9 +60,14 @@ contains
         end if
         call bcl_create_postcommunicator_continuity(G, inp, b, mf, par, btp, init, ref, mpic, dp_advec)
 
+        ! Apply the inverse mass matrix
+        !$acc parallel loop gang vector collapse(2) present(dp_advec, mt%massinv)
         do k = 1, inp%nlayers
-            dp_advec(:,k) = mt%massinv(:) * dp_advec(:,k)
+            do I = 1, G%npoin
+                dp_advec(I,k) = mt%massinv(I) * dp_advec(I,k)
+            end do
         end do
+        !$acc end parallel loop
 
     end subroutine layer_mass_rhs
 
