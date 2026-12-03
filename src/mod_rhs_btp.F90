@@ -42,7 +42,8 @@ contains
       real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers),   intent(in)  :: qprime_df
 
       ! 1. MPI halo exchange
-      call btp_create_precommunicator(G, inp, b, mf, init, par, ref, mpic, qb_df, qprime_df, inp%nvar_btp)
+      if (par%num_nbh > 0) &
+         call btp_create_precommunicator(G, inp, b, mf, init, par, ref, mpic, qb_df, qprime_df, inp%nvar_btp)
 
       ! 2. Volume terms, 3. local face fluxes
       if (inp%lgpu_kernels) then
@@ -54,7 +55,8 @@ contains
       end if
 
       ! 4. MPI face fluxes
-      call btp_create_postcommunicator(G, inp, b, mf, par, btp, init, ref, mpic, rhs_btp, inp%nvar_btp-1)
+      if (par%num_nbh > 0) &
+         call btp_create_postcommunicator(G, inp, b, mf, par, btp, init, ref, mpic, rhs_btp, inp%nvar_btp-1)
       ! M^-1 is applied in the SSPRK update
 
    end subroutine create_rhs_btp

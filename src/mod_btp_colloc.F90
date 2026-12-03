@@ -219,13 +219,12 @@ contains
       real, dimension(inp%nvar_btp,G%npoin),             intent(in)  :: qb_df
       real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in)  :: qprime_df
 
-      integer :: I, npoin_l
-
       ! Stage weight in the time averages
       wst = real(inp%kstages) * init%ssprk_w(ik)
 
       ! 1. MPI halo exchange
-      call btp_create_precommunicator(G, inp, b, mf, init, par, ref, mpic, qb_df, qprime_df, inp%nvar_btp)
+      if (par%num_nbh > 0) &
+         call btp_create_precommunicator(G, inp, b, mf, init, par, ref, mpic, qb_df, qprime_df, inp%nvar_btp)
 
       ! 2. Volume terms, 3. local face fluxes
       if (inp%lgpu_kernels) then
@@ -235,21 +234,14 @@ contains
       end if
       call btp_colloc_faces(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
 
-      ! 4. Receive the neighbour states
-      call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
-      call unpack_data_dg_general_df(G, b, par, ref%q_send, ref%q_recv, ref%send_data_dg, ref%recv_data_dg, &
-                                     ref%nbtp_var, ref%nboun_valid)
-
-      ! 5. MPI face fluxes
-      call btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs_btp)
-
-      ! 6. eta_cor mass source
-      npoin_l = G%npoin
-      !$acc parallel loop gang vector async(1) present(rhs_btp, btp%etacor_src_df)
-      do I = 1, npoin_l
-         rhs_btp(1,I) = rhs_btp(1,I) + btp%etacor_src_df(I)
-      end do
-      !$acc end parallel loop
+      ! 4. Receive the neighbour states, 5. MPI face fluxes
+      ! (the eta_cor source is added in the SSPRK update, mod_rk_mlswe)
+      if (par%num_nbh > 0) then
+         call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
+         call unpack_data_dg_general_df(G, b, par, ref%q_send, ref%q_recv, ref%send_data_dg, ref%recv_data_dg, &
+                                        ref%nbtp_var, ref%nboun_valid)
+         call btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs_btp)
+      end if
 
    end subroutine create_rhs_btp_colloc
 
@@ -1012,7 +1004,6 @@ contains
 
       neq = 3
       if (has_w) neq = 4
-      nv  = neq - 1
 
       ! Split-form pair weights, h(j,i) = -h(i,j)
       do kx = 1, b%nglx
@@ -1280,8 +1271,10 @@ contains
       real    :: cfx, cfy, cfz
       real    :: e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z
       real    :: F(3,4), S(4)
-      real    :: r(4), H_bcl_qij, f_ij, jac_i(3)
-      integer :: I, Iq, ie, kx, ky, l, m, ic, ieq, neq, nv, nelem_l, nglx_l, ngly_l, nlayers_l
+      real    :: r1, r2, r3, r4               ! RHS of mass, u, v, w at the node
+      real    :: ji1, ji2, ji3                ! Jacobian factors of the node in a pressure pair
+      real    :: H_bcl_qij, f_ij
+      integer :: I, Iq, ie, kx, ky, l, m, ieq, neq, nelem_l, nglx_l, ngly_l, nlayers_l
       integer :: botfr_l
       real    :: cd_l, alpha_bot_l
       logical :: has_w
@@ -1298,7 +1291,6 @@ contains
       nlayers_l   = inp%nlayers
       neq = 3
       if (has_w) neq = 4
-      nv  = neq - 1
 
       ! Thickness check (off: host sync each substep)
       ! call check_btp_thickness(b, G, inp, qb_df, 'btp_colloc_volume_gpu')
@@ -1309,28 +1301,25 @@ contains
          colloc_geom_set = .true.
       end if
 
-      !$acc parallel loop gang vector_length(32) async(1)                                        &
+      ! 1. Node physics, averages and fluxes (one thread per node)
+      !$acc parallel loop gang vector collapse(3) async(1)                                       &
       !$acc    present(G%intma, qb_df, init%pbprime_df, init%coriolis_df, init%kvector,          &
       !$acc            init%tau_wind_df, init%grad_zbot_df, tsp%wjac_df,                         &
       !$acc            mt%ksi_x, mt%ksi_y, mt%ksi_z, mt%eta_x, mt%eta_y, mt%eta_z,               &
-      !$acc            mt%zeta_x, mt%zeta_y, mt%zeta_z, b%dpsix, b%dpsiy, b%wglx, b%wgly,        &
+      !$acc            mt%zeta_x, mt%zeta_y, mt%zeta_z,                                          &
       !$acc            btp%bcl_H_df, btp%bcl_flux_df, btp%bcl_btp_flux_df, btp%bcl_pprime_df,    &
       !$acc            btp%ope_ave_df, btp%Qu_ave_df, btp%Qv_ave_df, btp%Qw_ave_df,              &
       !$acc            btp%tau_bot_ave_df, btp%btp_mass_flux_ave_df,                             &
-      !$acc            btp%colloc_flux_df, btp%ope_pp_df, btp%bcl_dalpha,                        &
-      !$acc            btp%colloc_jac_df, btp%colloc_h_e, btp%colloc_h_n, rhs_btp)               &
-      !$acc    firstprivate(has_w, neq, nv, botfr_l, cd_l, alpha_bot_l, g_l, wst_l,              &
+      !$acc            btp%colloc_flux_df, btp%ope_pp_df)                                        &
+      !$acc    private(Iq, m, dp, dpp, udp, vdp, wdp, ub, vb, wb, ubot, vbot, wbot, spd, pbq,    &
+      !$acc            pp_k, up_k, vp_k, wp_k, H_b, Hq, ope, ope2, wq,                           &
+      !$acc            sum_up2, sum_uv, sum_vu, sum_vp2, sum_uw, sum_vw, sum_ww, sum_wu,         &
+      !$acc            sum_wv, cfx, cfy, cfz, tb_u, tb_v, tb_w, sc_x, sc_y, sc_z,                &
+      !$acc            qu, quv, qvu, qv, quz, qvz, qwu, qwv, qw,                                 &
+      !$acc            e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z, F, S, ieq)                   &
+      !$acc    firstprivate(has_w, neq, botfr_l, cd_l, alpha_bot_l, g_l, wst_l,                  &
       !$acc                 nglx_l, ngly_l, nlayers_l)
       do ie = 1, nelem_l
-
-         ! 1. Node physics, averages and fluxes
-         !$acc loop vector collapse(2)                                                           &
-         !$acc    private(Iq, m, dp, dpp, udp, vdp, wdp, ub, vb, wb, ubot, vbot, wbot, spd, pbq, &
-         !$acc            pp_k, up_k, vp_k, wp_k, H_b, Hq, ope, ope2, wq,                        &
-         !$acc            sum_up2, sum_uv, sum_vu, sum_vp2, sum_uw, sum_vw, sum_ww, sum_wu,      &
-         !$acc            sum_wv, cfx, cfy, cfz, tb_u, tb_v, tb_w, sc_x, sc_y, sc_z,             &
-         !$acc            qu, quv, qvu, qv, quz, qvz, qwu, qwv, qw,                              &
-         !$acc            e_x, e_y, e_z, n_x, n_y, n_z, c_x, c_y, c_z, F, S, ieq)
          do ky = 1, ngly_l
             do kx = 1, nglx_l
 
@@ -1474,45 +1463,55 @@ contains
 
             end do
          end do
+      end do
+      !$acc end parallel loop
 
-         ! 2. Each node: own term, row, column and pressure pairs
-         !$acc loop vector collapse(2) private(Iq, I, l, m, ic, ieq, r, H_bcl_qij, f_ij, jac_i)
+      ! 2. Each node: own term, row, column and pressure pairs (one thread per node)
+      !$acc parallel loop gang vector collapse(3) async(1)                                       &
+      !$acc    present(G%intma, b%dpsix, b%dpsiy, b%wglx, b%wgly, btp%colloc_flux_df,            &
+      !$acc            btp%ope_pp_df, btp%bcl_dalpha, btp%colloc_jac_df, btp%colloc_h_e,         &
+      !$acc            btp%colloc_h_n, rhs_btp)                                                  &
+      !$acc    private(Iq, I, l, m, r1, r2, r3, r4, ji1, ji2, ji3, H_bcl_qij, f_ij)              &
+      !$acc    firstprivate(has_w, nglx_l, ngly_l, nlayers_l)
+      do ie = 1, nelem_l
          do ky = 1, ngly_l
             do kx = 1, nglx_l
 
                Iq = G%intma(kx, ky, 1, ie)
 
                ! dHdc Terms and sources: this node
-               !$acc loop seq
-               do ieq = 1, neq
-                  r(ieq) = btp%colloc_flux_df(3,ieq,Iq)
-               end do
+               r1 = btp%colloc_flux_df(3,1,Iq)
+               r2 = btp%colloc_flux_df(3,2,Iq)
+               r3 = btp%colloc_flux_df(3,3,Iq)
+               r4 = 0.0
+               if (has_w) r4 = btp%colloc_flux_df(3,4,Iq)
 
                ! dHde Terms
                !$acc loop seq
                do l = 1, nglx_l
-                  I = G%intma(l, ky, 1, ie)
-                  !$acc loop seq
-                  do ieq = 1, neq
-                     r(ieq) = r(ieq) + b%dpsix(kx, l) * btp%colloc_flux_df(1,ieq,I)
-                  end do
+                  I  = G%intma(l, ky, 1, ie)
+                  r1 = r1 + b%dpsix(kx, l) * btp%colloc_flux_df(1,1,I)
+                  r2 = r2 + b%dpsix(kx, l) * btp%colloc_flux_df(1,2,I)
+                  r3 = r3 + b%dpsix(kx, l) * btp%colloc_flux_df(1,3,I)
+                  if (has_w) r4 = r4 + b%dpsix(kx, l) * btp%colloc_flux_df(1,4,I)
                end do
 
                ! dHdn Terms
                !$acc loop seq
                do l = 1, ngly_l
-                  I = G%intma(kx, l, 1, ie)
-                  !$acc loop seq
-                  do ieq = 1, neq
-                     r(ieq) = r(ieq) + b%dpsiy(ky, l) * btp%colloc_flux_df(2,ieq,I)
-                  end do
+                  I  = G%intma(kx, l, 1, ie)
+                  r1 = r1 + b%dpsiy(ky, l) * btp%colloc_flux_df(2,1,I)
+                  r2 = r2 + b%dpsiy(ky, l) * btp%colloc_flux_df(2,2,I)
+                  r3 = r3 + b%dpsiy(ky, l) * btp%colloc_flux_df(2,3,I)
+                  if (has_w) r4 = r4 + b%dpsiy(ky, l) * btp%colloc_flux_df(2,4,I)
                end do
 
                ! Split-form pressure: pairs on the xi line
-               !$acc loop seq
-               do ic = 1, 3
-                  jac_i(ic) = btp%colloc_jac_df(ic,1,Iq)
-               end do
+               ji1 = btp%colloc_jac_df(1,1,Iq)
+               ji2 = btp%colloc_jac_df(2,1,Iq)
+               ji3 = 0.0
+               if (has_w) ji3 = btp%colloc_jac_df(3,1,Iq)
+
                !$acc loop seq
                do l = 1, nglx_l
                   if (l /= kx) then
@@ -1523,18 +1522,18 @@ contains
                         H_bcl_qij = H_bcl_qij + btp%bcl_dalpha(m) * btp%ope_pp_df(m,Iq) * btp%ope_pp_df(m,I)
                      end do
                      f_ij = 0.5 * b%wgly(ky) * btp%colloc_h_e(kx,l) * H_bcl_qij
-                     !$acc loop seq
-                     do ic = 1, nv
-                        r(ic+1) = r(ic+1) + f_ij * (jac_i(ic) + btp%colloc_jac_df(ic,1,I))
-                     end do
+                     r2   = r2 + f_ij * (ji1 + btp%colloc_jac_df(1,1,I))
+                     r3   = r3 + f_ij * (ji2 + btp%colloc_jac_df(2,1,I))
+                     if (has_w) r4 = r4 + f_ij * (ji3 + btp%colloc_jac_df(3,1,I))
                   end if
                end do
 
                ! Split-form pressure: pairs on the eta line
-               !$acc loop seq
-               do ic = 1, 3
-                  jac_i(ic) = btp%colloc_jac_df(ic,2,Iq)
-               end do
+               ji1 = btp%colloc_jac_df(1,2,Iq)
+               ji2 = btp%colloc_jac_df(2,2,Iq)
+               ji3 = 0.0
+               if (has_w) ji3 = btp%colloc_jac_df(3,2,Iq)
+
                !$acc loop seq
                do l = 1, ngly_l
                   if (l /= ky) then
@@ -1545,18 +1544,17 @@ contains
                         H_bcl_qij = H_bcl_qij + btp%bcl_dalpha(m) * btp%ope_pp_df(m,Iq) * btp%ope_pp_df(m,I)
                      end do
                      f_ij = 0.5 * b%wglx(kx) * btp%colloc_h_n(ky,l) * H_bcl_qij
-                     !$acc loop seq
-                     do ic = 1, nv
-                        r(ic+1) = r(ic+1) + f_ij * (jac_i(ic) + btp%colloc_jac_df(ic,2,I))
-                     end do
+                     r2   = r2 + f_ij * (ji1 + btp%colloc_jac_df(1,2,I))
+                     r3   = r3 + f_ij * (ji2 + btp%colloc_jac_df(2,2,I))
+                     if (has_w) r4 = r4 + f_ij * (ji3 + btp%colloc_jac_df(3,2,I))
                   end if
                end do
 
                ! Store RHS
-               !$acc loop seq
-               do ieq = 1, neq
-                  rhs_btp(ieq, Iq) = r(ieq)
-               end do
+               rhs_btp(1, Iq) = r1
+               rhs_btp(2, Iq) = r2
+               rhs_btp(3, Iq) = r3
+               if (has_w) rhs_btp(4, Iq) = r4
 
             end do
          end do
