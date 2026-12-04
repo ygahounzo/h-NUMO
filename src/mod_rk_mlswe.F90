@@ -17,7 +17,7 @@ module mod_rk_mlswe
 contains
 
    subroutine ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, &
-      qb_df, qprime_df, dt_btp_in)
+      qb_df, qprime_df, dt_btp_in, qb_visc)
 
       use mod_grid,              only: grid
       use mod_input,             only: input
@@ -54,13 +54,17 @@ contains
       real, dimension(inp%nvar_btp,G%npoin),             intent(inout) :: qb_df
       real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in)    :: qprime_df
       real,                                               intent(in)    :: dt_btp_in
+      ! Stage state of the held Laplacian (lbtp_visc_held); absent = per-stage Laplacian
+      real, dimension(inp%nvar_btp,G%npoin), optional,   intent(in)    :: qb_visc
 
-      integer :: mstep, ik, I, iv, nvarb_f, iarr, ichk
+      integer :: mstep, ik, I, iv, nvarb_f, iarr, ichk, narr_ave
       real    :: N_inv, a0, a1, a2, dtt, inv_qb1, wst_l, qnew, rhs_k, nx, ny, nz, unl
-      logical :: use_q0, use_q2, use_visc, has_w
+      logical :: use_q0, use_q2, use_visc, visc_held, has_w
 
       nvarb_f  = inp%nvar_btp
       use_visc = (inp%method_visc > 0)
+      ! Barotropic Laplacian once, from the stage state qb_visc, held over the sub-steps
+      visc_held = use_visc .and. inp%lbtp_visc_held .and. present(qb_visc)
       has_w    = (inp%nvar_btp == 5)   ! sphere: w carried
 
       ! Device work runs on async queue 1; the host waits only before MPI sends,
@@ -104,6 +108,14 @@ contains
       ! Collocated BTP: zero the nodal accumulators, build the layer coefficients
       if (inp%btp_collocation) call btp_colloc_begin(G, inp, b, init, btp, qprime_df)
 
+      ! Held viscosity: graduvb_ave and graduvb_face_ave hold the start gradient
+      ! itself (not a sum), so the layer Laplacian sees the same gradient
+      if (visc_held) then
+         !$acc wait(1)
+         call btp_create_laplacian(G, inp, b, mf, par, btp, init, ref, mpic, tsp, mt, &
+                                   btp%rhs_btp_visc, qb_visc)
+      end if
+
       ! Barotropic sub-steps (SSPRK)
       do mstep = 1, init%N_btp
 
@@ -129,7 +141,7 @@ contains
                btp%rhs_btp, qb_df, qprime_df)
             end if
 
-            if (inp%method_visc > 0) then
+            if (use_visc .and. .not. visc_held) then
                !$acc wait(1)
                call btp_create_laplacian(G, inp, b, mf, par, btp, init, ref, mpic, tsp, mt, &
                                          btp%rhs_btp_visc, qb_df)
@@ -213,9 +225,13 @@ contains
 
       N_inv = 1.0 / real(inp%kstages * init%N_btp)
 
+      ! Held viscosity: the gradients (21, 22) are not sums, leave them unscaled
+      narr_ave = 22
+      if (visc_held) narr_ave = 20
+
       ! Sums -> averages: one kernel, one gang per (array, chunk)
-      !$acc parallel loop gang collapse(2) async(1) default(present)
-      do iarr = 1, 22
+      !$acc parallel loop gang collapse(2) async(1) default(present) firstprivate(narr_ave)
+      do iarr = 1, narr_ave
          do ichk = 1, acc_nchunk
             select case (iarr)
             case ( 1); call acc_scale_slice(btp%uvb_ave_df, size(btp%uvb_ave_df), N_inv, ichk, acc_nchunk)

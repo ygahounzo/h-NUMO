@@ -82,7 +82,14 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    ! Chen APE force (c_APE > 0)
    call ape_stage(G, b, inp, mf, par, ref, tsp, init%alpha_mlswe, init%zbot_df, q_df)
 
-   call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, qb_df, bcl%qprime_df, inp%dt_btp)
+   ! Held BTP Laplacian: predictor at t=n
+   if (inp%lbtp_visc_held) then
+      !$acc kernels present(bcl%qb_visc_df, qb_df)
+      bcl%qb_visc_df = qb_df
+      !$acc end kernels
+   end if
+   call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, qb_df, bcl%qprime_df, inp%dt_btp, &
+                                  bcl%qb_visc_df)
    call create_rhs_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, bcl%rhs_bcl, bcl%qprime_df, q_df)
 
    !$acc kernels present(q_df_pred, q_df, bcl%rhs_bcl)
@@ -145,6 +152,13 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    ! Primed predicted state, before restoring the old BTP state
    call extract_qprime_df_face(G, inp, b, mt, tsp, init, bcl, qprime_df_pred, q_df_pred, qb_df)
 
+   ! Held BTP Laplacian: corrector at the time-centred state, as the layer forcing
+   if (inp%lbtp_visc_held) then
+      !$acc kernels present(bcl%qb_visc_df, bcl%qbp_df, qb_df)
+      bcl%qb_visc_df = 0.5*(bcl%qbp_df + qb_df)
+      !$acc end kernels
+   end if
+
    !$acc kernels present(qb_df, bcl%qbp_df)
    qb_df = bcl%qbp_df
    !$acc end kernels
@@ -158,7 +172,8 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    if (.not. inp%btp_collocation .or. inp%method_visc > 0) &
       call btp_bcl_coeffs_qdf(G, inp, b, tsp, bcl, btp, bcl%qprime_df, init%alpha_mlswe, init%pbprime_df)
    call ape_stage(G, b, inp, mf, par, ref, tsp, init%alpha_mlswe, init%zbot_df, q_df_pred)
-   call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, qb_df, bcl%qprime_df, inp%dt_btp)
+   call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, qb_df, bcl%qprime_df, inp%dt_btp, &
+                                  bcl%qb_visc_df)
 
    ! Layer continuity
    call layer_mass_rhs(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, rhs_dp, bcl%qprime_df)

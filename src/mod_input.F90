@@ -58,8 +58,10 @@ module mod_input
       real(kind=r8) :: cd_mlswe
       real(kind=r8) :: dp_tau_bot
       real(kind=r8) :: dp_tau_wind
+      real(kind=r8) :: double_gyre_tau0  ! double_gyre_sph wind amplitude (Pa)
       integer       :: method_visc
       integer       :: botfr
+      logical       :: lbot_sign_fix  ! layer bottom-stress split with the drag sign (default off: old sign)
       integer       :: adjust_H_vertical_sum
       integer       :: adjust_bcl_mom_flux
       real(kind=r8) :: visc_mlswe
@@ -67,6 +69,7 @@ module mod_input
       real(kind=r8) :: f0
       real(kind=r8) :: beta
       real(kind=r8) :: dry_cutoff
+      real(kind=r8) :: bcl_diss_fac  ! internal-wave LLF penalty on the layer fluxes (0 = off, 1 = full)
       real(kind=r8) :: c_APE
       real(kind=r8) :: h_cutoff1, h_cutoff2
 
@@ -167,6 +170,7 @@ module mod_input
       logical :: lgpu_kernels      ! run the GPU routines (*_gpu); always true in OpenACC builds
       logical :: lradial_sphere_normal ! sphere: metric/normal zeta = exact radial direction
       logical :: btp_collocation   ! barotropic RHS by GLL collocation + eta_cor column correction (CPU prototype)
+      logical :: lbtp_visc_held    ! BTP Laplacian once per BTP sub-cycle, at the bcl stage state, held over the sub-steps
       logical :: lread_bc
       logical :: lserial_grid_creation
       logical :: lparallel_grid_creation
@@ -271,8 +275,10 @@ module mod_input
       real(kind=r8) :: cd_mlswe = 0.0
       real(kind=r8) :: dp_tau_bot = 0.0
       real(kind=r8) :: dp_tau_wind = 0.0
+      real(kind=r8) :: double_gyre_tau0 = 0.1_r8  ! double_gyre_sph wind amplitude (Pa)
       integer :: method_visc = 0
       integer :: botfr = 0
+      logical :: lbot_sign_fix = .false.
       integer :: adjust_H_vertical_sum = 2
       integer :: adjust_bcl_mom_flux = 1
       real(kind=r8) :: visc_mlswe = 0.0
@@ -281,6 +287,7 @@ module mod_input
       real(kind=r8) :: beta = 0.0
       real(kind=r8) :: c_APE = 0.0          ! Chen (2025) APE coefficient nu [m^2] on interior interfaces (0 = off)
       real(kind=r8) :: dry_cutoff = 1.0e-10
+      real(kind=r8) :: bcl_diss_fac = 0.0_r8  ! internal-wave LLF penalty on the layer fluxes (0 = off, 1 = full)
       real(kind=r8) :: h_cutoff1 = 0.0, h_cutoff2 = 0.0
    
       !-----------------------------------------------------------------------
@@ -383,6 +390,7 @@ module mod_input
       logical :: lgpu_kernels = .false.       ! run the *_gpu routines on the host (testing); forced on in OpenACC builds
       logical :: lradial_sphere_normal = .false. ! sphere: zeta = radial direction, so face normals match across faces
       logical :: btp_collocation = .false.       ! barotropic RHS at the GLL nodes (mod_btp_colloc, CPU prototype)
+      logical :: lbtp_visc_held = .false.        ! BTP Laplacian at the bcl stage state, held over the sub-steps (nlayers > 1)
       logical :: lsector_mesh_external = .false. ! preserve supplied EXTERNAL_MESH.inp for sphere_sector
       logical :: lread_external_grid = .false.
       logical :: lread_bc       = .false.
@@ -468,11 +476,12 @@ module mod_input
          limit_threshold, &
          imass, &
          ad_mlswe, cd_mlswe, dp_tau_bot, dp_tau_wind, dt_btp,method_visc,&
-         visc_mlswe, max_shear_dz, adjust_H_vertical_sum, botfr, &
+         visc_mlswe, max_shear_dz, adjust_H_vertical_sum, botfr, lbot_sign_fix, &
          dg_integ_exact, dump_data, lcheck_conserved, ienergy_runtime, adjust_bcl_mom_flux, &
-         f0, beta, dry_cutoff, c_APE, h_cutoff1, h_cutoff2, &
-         bcl_time_method, rk_bcl_FS, rho_layers, &
-         C_smag, lwrite_vorticity, lgpu_kernels, lradial_sphere_normal, btp_collocation
+         f0, beta, dry_cutoff, bcl_diss_fac, c_APE, h_cutoff1, h_cutoff2, &
+         bcl_time_method, rk_bcl_FS, rho_layers, double_gyre_tau0, &
+         C_smag, lwrite_vorticity, lgpu_kernels, lradial_sphere_normal, btp_collocation, &
+         lbtp_visc_held
  
      namelist /gridnl/ nelx, nely, nelz, nopx, nopy, nopz, xdims, ydims, ztop, zbottom, &
          geometry_type, &
@@ -649,18 +658,23 @@ module mod_input
       inp%cd_mlswe                       = cd_mlswe
       inp%dp_tau_bot                     = dp_tau_bot
       inp%dp_tau_wind                    = dp_tau_wind
+      inp%double_gyre_tau0               = double_gyre_tau0
       inp%method_visc                    = method_visc
       inp%botfr                          = botfr
+      inp%lbot_sign_fix                  = lbot_sign_fix
       inp%adjust_H_vertical_sum          = adjust_H_vertical_sum
       inp%adjust_bcl_mom_flux            = adjust_bcl_mom_flux
       inp%visc_mlswe                     = visc_mlswe
       inp%max_shear_dz                   = max_shear_dz
       inp%f0                             = f0
       inp%beta                           = beta
+      if (.not. (bcl_diss_fac >= 0.0 .and. bcl_diss_fac <= huge(bcl_diss_fac))) &
+         error stop "bcl_diss_fac must be finite and nonnegative"
       if (.not. (c_APE >= 0.0 .and. c_APE <= huge(c_APE))) &
          error stop "c_APE must be finite and nonnegative"
       inp%c_APE                          = c_APE
       inp%dry_cutoff                     = dry_cutoff
+      inp%bcl_diss_fac                   = bcl_diss_fac
       inp%h_cutoff1                      = h_cutoff1
       inp%h_cutoff2                      = h_cutoff2
       inp%xdims                          = xdims
@@ -763,6 +777,7 @@ module mod_input
       inp%lgpu_kernels                   = lgpu_kernels
       inp%lradial_sphere_normal          = lradial_sphere_normal
       inp%btp_collocation                = btp_collocation
+      inp%lbtp_visc_held                 = lbtp_visc_held
       inp%lico_mesh_external             = lico_mesh_external
       if(lico_mesh_external.and.trim(geometry_type)/="sphere_ico") &
          error stop "lico_mesh_external requires sphere_ico"

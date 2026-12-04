@@ -71,6 +71,7 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,a,t55,a)')      'BCL_TIME_METHOD = "',trim(inp%bcl_time_method)//'"', '! baroclinic time integration method'
    write(fu,'(a,l1,t55,a)')     'LRADIAL_SPHERE_NORMAL = ', inp%lradial_sphere_normal, '! sphere: metric/normal zeta = exact radial direction'
    write(fu,'(a,l1,t55,a)')     'BTP_COLLOCATION = ', inp%btp_collocation, '! barotropic RHS at the GLL nodes (CPU prototype)'
+   write(fu,'(a,l1,t55,a)')     'LBTP_VISC_HELD = ', inp%lbtp_visc_held, '! BTP Laplacian held over the sub-steps'
    write(fu,'(a,i0,t55,a)')     'KSTAGES_BTP = ',     inp%kstages,        '! barotropic RK stages'
    write(fu,'(a,i0,t55,a)')     'KSTAGES_BCL = ',     inp%kstages_bcl,    '! baroclinic RK stages'
    write(fu,'(a,l1,t55,a)')     'RK_BCL_FS = ',            inp%rk_bcl_FS,            '! baroclinic free-surface coupling flag'
@@ -85,7 +86,10 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,es14.6,t55,a)') 'CD_MLSWE = ',        inp%cd_mlswe,       '! [m2 s-1] thickness diffusivity'
    write(fu,'(a,es14.6,t55,a)') 'DP_TAU_BOT = ',      inp%dp_tau_bot,     '! bottom drag coefficient'
    write(fu,'(a,es14.6,t55,a)') 'DP_TAU_WIND = ',     inp%dp_tau_wind,    '! wind stress coefficient'
-   write(fu,'(a,i0,t55,a)')     'BOTFR = ',           inp%botfr,          '! bottom friction type (0=none)'
+   if (trim(inp%test_case) == 'double_gyre_sph') &
+      write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_TAU0 = ', inp%double_gyre_tau0, '! double_gyre_sph wind amplitude (Pa)'
+   write(fu,'(a,i0,t55,a)')     'BOTFR = ',           inp%botfr,          '! bottom friction (0 none, 1 cd*h_bot*u, 2 quadratic, 3 linear cd*u)'
+   write(fu,'(a,l1,t55,a)')     'LBOT_SIGN_FIX = ',   inp%lbot_sign_fix,  '! layer bottom-stress split with the drag sign'
    write(fu,'(a)')
 
    ! -----------------------------------------------------------------------
@@ -116,6 +120,7 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,es14.6,t55,a)') 'FILTER_S0 = ', inp%filter_s0, '! sensor threshold, log10(E_top/E_all)'
    write(fu,'(a,es14.6,t55,a)') 'FILTER_KAPPA = ', inp%filter_kappa, '! sensor ramp half-width'
    write(fu,'(a,es14.6,t55,a)') 'DRY_CUTOFF = ',      inp%dry_cutoff,     '! [m] minimum layer thickness (wetting/drying)'
+   write(fu,'(a,es14.6,t55,a)') 'BCL_DISS_FAC = ',    inp%bcl_diss_fac,   '! internal-wave LLF penalty (0=off, 1=full)'
    write(fu,'(a,l1,t55,a)') 'LGPU_KERNELS = ', inp%lgpu_kernels, '! T: *_gpu routines (on the device in OpenACC builds, on the host otherwise)'
    write(fu,'(a,l1,t55,a)') 'LICO_MESH_EXTERNAL = ', inp%lico_mesh_external, '! use supplied EXTERNAL_MESH.inp instead of generating ico grid'
    write(fu,'(a,l1,t55,a)') 'LSECTOR_MESH_EXTERNAL = ', inp%lsector_mesh_external, '! use supplied EXTERNAL_MESH.inp instead of generating sector grid'

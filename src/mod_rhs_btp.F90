@@ -183,6 +183,8 @@ contains
                vbot = vp_k + vb
                if (botfr_l == 1) then
                   spd = (cd_mlswe_l / gravity) * pp_k
+               elseif (botfr_l == 3) then
+                  spd = cd_mlswe_l / alpha_bot_l
                else
                   spd = (cd_mlswe_l / alpha_bot_l) * sqrt(ubot**2 + vbot**2)
                end if
@@ -443,6 +445,11 @@ contains
             elseif (botfr_l == 2) then
                ubot = up_k + ub;  vbot = vp_k + vb;  wbot = wp_k + wb
                spd  = (cd_l / alpha_bot_l) * sqrt(ubot**2 + vbot**2 + wbot**2)
+               tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
+            elseif (botfr_l == 3) then
+               ! Linear stress rho cd u_bot, cd [m s-1]
+               ubot = up_k + ub;  vbot = vp_k + vb;  wbot = wp_k + wb
+               spd  = cd_l / alpha_bot_l
                tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
             end if
 
@@ -744,6 +751,11 @@ contains
                elseif (botfr_l == 2) then
                   ubot = up_k + ub;  vbot = vp_k + vb;  wbot = wp_k + wb
                   spd  = (cd_l / alpha_bot_l) * sqrt(ubot**2 + vbot**2 + wbot**2)
+                  tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
+               elseif (botfr_l == 3) then
+                  ! Linear stress rho cd u_bot, cd [m s-1]
+                  ubot = up_k + ub;  vbot = vp_k + vb;  wbot = wp_k + wb
+                  spd  = cd_l / alpha_bot_l
                   tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
                end if
 

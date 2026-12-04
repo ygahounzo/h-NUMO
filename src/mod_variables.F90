@@ -144,6 +144,7 @@ module mod_variables
       real, dimension(:,:,:), allocatable :: q1_df    ! (nvar_bcl,npoin,nlayers) rk3 only
       real, dimension(:,:,:),   allocatable :: uv_df    ! (2,npoin,nlayers)
       real, dimension(:,:),     allocatable :: qbp_df   ! (nvar_btp,npoin)
+      real, dimension(:,:),     allocatable :: qb_visc_df ! (nvar_btp,npoin): stage state of the held BTP Laplacian
       integer, dimension(:,:),  allocatable :: dry_flg  ! (nelem,nlayers): 0=wet,1=mixed,2=dry
       real,    dimension(:,:),  allocatable :: nu_smag  ! (npoin,nlayers): Smagorinsky eddy viscosity
       ! Weighted flux/source coefficients of the sphere BCL volume integral,
@@ -172,6 +173,7 @@ module mod_variables
       ! normal mass, u, v, w flux, left/right side; face_gather (2,npoin) signed face
       ! node index n + ngl*(iface-1) of the node's xi-face (1) and eta-face (2), <0 left
       real, dimension(:,:,:), allocatable :: sf_gl, sf_gr
+      real, dimension(:,:,:), allocatable :: sf_bd   ! (side,k,ifq) layer dp for the internal-wave penalty speed
       integer, dimension(:,:), allocatable :: face_gather
 
    end type bcl_CS
@@ -370,7 +372,7 @@ contains
             bcl%dpprime_visc_scaled,                                      &
             bcl%rhs_bcl,              bcl%rhs_visc_bcl,                  &
             bcl%q0_df,                bcl%q1_df,                         &
-            bcl%uv_df,                bcl%qbp_df,                        &
+            bcl%uv_df,                bcl%qbp_df,     bcl%qb_visc_df,    &
             bcl%dry_flg,              bcl%nu_smag)
       end if
 
@@ -392,6 +394,7 @@ contains
          bcl%q1_df(inp%nvar_bcl,G%npoin,inp%nlayers),                            &
          bcl%uv_df(inp%nvar_bcl-1,G%npoin,inp%nlayers),                          &
          bcl%qbp_df(inp%nvar_btp,G%npoin),                                       &
+         bcl%qb_visc_df(inp%nvar_btp,G%npoin),                                   &
          bcl%dry_flg(G%nelem,inp%nlayers),                                        &
          bcl%nu_smag(G%npoin,inp%nlayers),                                        &
          stat=stat)
@@ -407,7 +410,7 @@ contains
                bcl%sf_z, bcl%sf_mdl, bcl%sf_mdr, bcl%sf_H,                    &
                bcl%sf_fdp, bcl%sf_fu, bcl%sf_fv, bcl%sf_fw,                   &
                bcl%sf_pep, bcl%sf_pem, bcl%sf_zep, bcl%sf_zem,                &
-               bcl%sf_hl, bcl%sf_hr, bcl%sf_gl, bcl%sf_gr, bcl%face_gather)
+               bcl%sf_hl, bcl%sf_hr, bcl%sf_gl, bcl%sf_gr, bcl%sf_bd, bcl%face_gather)
          end if
          allocate(                                                               &
             btp%F_vol(G%npoin_q,4,3),                                        &
@@ -426,6 +429,7 @@ contains
             bcl%sf_fdp(b%nq*G%nface,3,inp%nlayers), bcl%sf_fu(b%nq*G%nface,3,inp%nlayers),  &
             bcl%sf_fv(b%nq*G%nface,3,inp%nlayers),  bcl%sf_fw(b%nq*G%nface,3,inp%nlayers),  &
             bcl%sf_gl(b%nq*G%nface,4,inp%nlayers),  bcl%sf_gr(b%nq*G%nface,4,inp%nlayers),  &
+            bcl%sf_bd(2,inp%nlayers,b%nq*G%nface),                                  &
             bcl%face_gather(2,G%npoin),                                             &
             stat=stat)
          if (stat /= 0) stop "** Not Enough Memory – mod_allocate_mlswe (GPU work arrays)"

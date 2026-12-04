@@ -162,6 +162,14 @@ module mod_initial
                 call initial_conditions(inp, G, b, mf, init)
             end if
 
+            ! Internal-wave penalty needs positive specific volumes, density increasing downward
+            if (inp%bcl_diss_fac > 0.0) then
+                if (any(.not. (init%alpha_mlswe > 0.0 .and. init%alpha_mlswe <= huge(1.0)))) &
+                    error stop "bcl_diss_fac requires finite positive layer specific volumes"
+                if (any(init%alpha_mlswe(2:nlayers) > init%alpha_mlswe(1:nlayers-1))) &
+                    error stop "bcl_diss_fac requires density nondecreasing from top to bottom"
+            end if
+
             init%zbot_df_init = init%zbot_df
                 
             call bot_topo_derivatives(b, G, inp, mf, init%zbot, init%zbot_face, init%zbot_df)

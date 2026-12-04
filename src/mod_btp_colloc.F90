@@ -931,7 +931,7 @@ contains
 
    subroutine btp_colloc_set_etacor(G, inp, mt, btp, q_df, qb_df)
 
-      ! eta_cor (MOM6): d = sum dp_k - p_b becomes a mass source d/dt for this step
+      ! eta_cor: d = sum dp_k - p_b becomes a mass source d/dt for this step
       ! (stored before M^-1)
 
       use mod_grid,      only: grid
@@ -1091,6 +1091,11 @@ contains
                elseif (botfr_l == 2) then
                   ubot = up_k + ub;  vbot = vp_k + vb;  wbot = wp_k + wb
                   spd  = (cd_l / alpha_bot_l) * sqrt(ubot**2 + vbot**2 + wbot**2)
+                  tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
+               elseif (botfr_l == 3) then
+                  ! Linear stress rho cd u_bot, cd [m s-1]
+                  ubot = up_k + ub;  vbot = vp_k + vb;  wbot = wp_k + wb
+                  spd  = cd_l / alpha_bot_l
                   tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
                end if
 
@@ -1394,6 +1399,11 @@ contains
                elseif (botfr_l == 2) then
                   ubot = up_k + ub;  vbot = vp_k + vb;  wbot = wp_k + wb
                   spd  = (cd_l / alpha_bot_l) * sqrt(ubot**2 + vbot**2 + wbot**2)
+                  tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
+               elseif (botfr_l == 3) then
+                  ! Linear stress rho cd u_bot, cd [m s-1]
+                  ubot = up_k + ub;  vbot = vp_k + vb;  wbot = wp_k + wb
+                  spd  = cd_l / alpha_bot_l
                   tb_u = spd * ubot;  tb_v = spd * vbot;  tb_w = spd * wbot
                end if
 
