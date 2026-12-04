@@ -28,6 +28,10 @@ module mod_initial_mlswe
     ! so that check_btp_thickness can report "BTP failure at step N".
     integer, save :: bcl_itime = 0
 
+    ! poslimiter scratch: thickness interpolated in x to the quadrature points, one
+    ! slice per element. Kept on the device between calls so poslimiter can run async.
+    real, allocatable, save :: poslim_T(:,:,:)
+
     contains
     
     !> Compute the gradient of the bottom topography at quadrature points
@@ -390,7 +394,7 @@ module mod_initial_mlswe
 
         real    :: pmin, pavg, uavg, vavg, wavg, wsum, wjac, threshold, theta, denom
         real    :: d1, d2, d3, d4, hn
-        real    :: threshold_k(inp%nlayers)
+        real    :: g_l
         ! Relative reduction of theta: keeps the limited minimum a few ulps above
         ! the threshold despite rounding, and theta < 1 whenever pmin < threshold.
         real, parameter :: theta_safety = 8.0 * epsilon(1.0)
@@ -400,9 +404,6 @@ module mod_initial_mlswe
         logical :: has_w, has_nan_e
         integer :: iq, jq
         real    :: s
-        ! Thickness interpolated in x to the quadrature points (sum-factorised minimum),
-        ! one slice per element so the GPU gangs need no private array
-        real    :: T(b%nqx, b%ngly, G%nelem)
 
         nelem_l      = G%nelem
         nlayers_l    = inp%nlayers
@@ -416,9 +417,13 @@ module mod_initial_mlswe
         dry_cutoff_l = inp%dry_cutoff
         has_w        = (inp%nvar_bcl == 4) ! w (vertical momentum) is only carried on sphere_hex
 
-        do k = 1, nlayers_l
-            threshold_k(k) = (gravity / alpha(k)) * dry_cutoff_l
-        end do
+        g_l          = gravity
+
+        ! Scratch for the x-interpolated thickness (sum-factorised minimum): first call only
+        if (.not. allocated(poslim_T)) then
+            allocate(poslim_T(b%nqx, b%ngly, G%nelem))
+            !$acc enter data create(poslim_T)
+        end if
 
         ! Zhang-Shu limiting of each layer toward its element mean, with the
         ! minimum taken over the nodes and the volume and face quadrature points
@@ -434,11 +439,10 @@ module mod_initial_mlswe
         ! case where the compensation pushes a neighbour below its threshold.
         !
         ! DG elements own their nodes exclusively -- no cross-element races on q.
-        !$acc data create(T)
-        !$acc parallel loop default(present) gang                                                               &
-        !$acc    copyin(threshold_k)                                                                            &
-        !$acc    present(G%intma, b%psiqx, b%psiqy, mt%jac, q, T)                                               &
-        !$acc    firstprivate(nelem_l, nlayers_l, nglx_l, ngly_l, nglz_l, nqx_l, nqy_l, nvar_l, npoin_l, has_w) &
+        !$acc parallel loop default(present) gang async(1)                                                      &
+        !$acc    present(G%intma, b%psiqx, b%psiqy, mt%jac, q, alpha, poslim_T)                                 &
+        !$acc    firstprivate(nelem_l, nlayers_l, nglx_l, ngly_l, nglz_l, nqx_l, nqy_l, nvar_l, npoin_l, has_w, &
+        !$acc                 g_l, dry_cutoff_l)                                                                &
         !$acc    private(pmin, pavg, uavg, vavg, wavg, wsum, wjac, threshold, theta, denom,                     &
         !$acc            d1, d2, d3, d4, hn, I, k, kc, n, m, ipass, has_nan_e, iq, jq, s)
         do e = 1, nelem_l
@@ -446,7 +450,7 @@ module mod_initial_mlswe
             do ipass = 1, 2
                 !$acc loop seq
                 do k = 1, nlayers_l
-                    threshold = threshold_k(k)
+                    threshold = (g_l / alpha(k)) * dry_cutoff_l
                     kc = k + 1
                     if (k == nlayers_l) kc = k - 1
 
@@ -496,7 +500,7 @@ module mod_initial_mlswe
                             do n = 1, nglx_l
                                 s = s + b%psiqx(n,iq) * q(1,G%intma(n,m,1,e),k)
                             end do
-                            T(iq,m,e) = s
+                            poslim_T(iq,m,e) = s
                         end do
                     end do
 
@@ -507,7 +511,7 @@ module mod_initial_mlswe
                             s = 0.0
                             !$acc loop seq
                             do m = 1, ngly_l
-                                s = s + b%psiqy(m,jq) * T(iq,m,e)
+                                s = s + b%psiqy(m,jq) * poslim_T(iq,m,e)
                             end do
                             pmin = min(pmin, s)
                         end do
@@ -575,7 +579,6 @@ module mod_initial_mlswe
             end do !ipass
         end do !e
         !$acc end parallel loop
-        !$acc end data
 
     end subroutine poslimiter
 
@@ -611,7 +614,7 @@ module mod_initial_mlswe
       dry_cutoff_l = real(inp%dry_cutoff)
 
       ! One gang per (element, layer) pair; inner ip loop is sequential.
-      !$acc parallel loop default(present) gang collapse(2)            &
+      !$acc parallel loop default(present) gang collapse(2) async(1)   &
       !$acc    present(tsp%indexq_e, tsp%indexq, q_df, alpha, dry_flg) &
       !$acc    firstprivate(nelem_l, nlayers_l, npts_l, dry_cutoff_l)  &
       !$acc    private(any_wet, any_dry, dp_node, threshold, Iq, I)
@@ -672,7 +675,7 @@ module mod_initial_mlswe
 
         ! .not.(dp >= 0) is true for both negative and NaN dp.
         nbad = 0
-        !$acc parallel loop default(present) gang vector collapse(2) present(q) &
+        !$acc parallel loop default(present) gang vector collapse(2) async(1) present(q) &
         !$acc    firstprivate(npoin_l, nlayers_l) reduction(+:nbad)
         do k = 1, nlayers_l
             do I = 1, npoin_l
@@ -680,6 +683,9 @@ module mod_initial_mlswe
             end do
         end do
         !$acc end parallel loop
+
+        ! nbad is needed on the host: the queue 1 work so far is done after this
+        !$acc wait(1)
 
         if (nbad == 0) return
 

@@ -33,7 +33,7 @@ contains
       use mod_rhs_btp,           only: create_rhs_btp
       use mod_barotropic_terms,  only: btp_mom_boundary_df
       use mod_btp_colloc,        only: btp_colloc_begin, create_rhs_btp_colloc, btp_colloc_to_quad, &
-                                       btp_colloc_flux_match, btp_colloc_flux_match_quad
+                                       btp_colloc_flux_match, btp_colloc_flux_match_quad, btp_colloc_rk_stage
       use mod_laplacian_quad,    only: btp_create_laplacian
       use mod_openacc_utilities, only: acc_scale_slice, acc_nchunk
 
@@ -59,13 +59,17 @@ contains
 
       integer :: mstep, ik, I, iv, nvarb_f, iarr, ichk, narr_ave
       real    :: N_inv, a0, a1, a2, dtt, inv_qb1, wst_l, qnew, rhs_k, nx, ny, nz, unl
-      logical :: use_q0, use_q2, use_visc, visc_held, has_w
+      logical :: use_q0, use_q2, use_visc, visc_held, has_w, save0, save2, fused
 
       nvarb_f  = inp%nvar_btp
       use_visc = (inp%method_visc > 0)
       ! Barotropic Laplacian once, from the stage state qb_visc, held over the sub-steps
       visc_held = use_visc .and. inp%lbtp_visc_held .and. present(qb_visc)
       has_w    = (inp%nvar_btp == 5)   ! sphere: w carried
+
+      ! Collocated GPU solver: the volume kernel does the SSPRK update of each node when
+      ! nothing is added to the RHS after it (no MPI faces, no viscosity)
+      fused = inp%btp_collocation .and. inp%lgpu_kernels .and. par%num_nbh == 0 .and. .not. use_visc
 
       ! Device work runs on async queue 1; the host waits only before MPI sends,
       ! the viscosity and at the end
@@ -119,10 +123,6 @@ contains
       ! Barotropic sub-steps (SSPRK)
       do mstep = 1, init%N_btp
 
-         !$acc kernels default(present) async(1) present(btp%qb0_df, qb_df)
-         btp%qb0_df = qb_df
-         !$acc end kernels
-
          do ik = 1, inp%kstages
 
             a0  = init%ssprk_a(ik,1)
@@ -133,7 +133,17 @@ contains
             wst_l = 1.0
             if (inp%btp_collocation) wst_l = real(inp%kstages) * init%ssprk_w(ik)
 
+            ! Terms with a zero coefficient (a0, a2) or no viscosity are not read
+            use_q0 = (a0 /= 0.0)
+            use_q2 = (a2 /= 0.0)
+
+            ! The update stores the stage-start states it needs: qb0 at stage 1, and for
+            ! the 5-stage SSPRK qb2 (the state after stage 2) at stage 3
+            save0 = (ik == 1)
+            save2 = (inp%kstages == 5 .and. ik == 3)
+
             if (inp%btp_collocation) then
+               call btp_colloc_rk_stage(fused, a0, a1, a2, dtt, use_q0, use_q2, save0, save2)
                call create_rhs_btp_colloc(G, inp, b, mf, par, btp, init, ref, mpic, tsp, mt, ik, &
                   btp%rhs_btp, qb_df, qprime_df)
             else
@@ -147,65 +157,78 @@ contains
                                          btp%rhs_btp_visc, qb_df)
             end if
 
-            ! Terms with a zero coefficient (a0, a2) or no viscosity are not read
-            use_q0 = (a0 /= 0.0)
-            use_q2 = (a2 /= 0.0)
+            ! SSPRK update (done in the collocated volume kernel when fused)
+            if (.not. fused) then
 
-            !$acc parallel loop default(present) async(1) present(btp%qb0_df, btp%qb2_df, btp%rhs_btp_visc, &
-            !$acc                        btp%ope2_ave_df, btp%uvb_ave_df, btp%rhs_btp,                      &
-            !$acc                        btp%etacor_src_df, init%pbprime_df, init%kvector,                  &
-            !$acc                        mt%massinv, qb_df)                                                 &
-            !$acc    private(iv, qnew, rhs_k, inv_qb1, nx, ny, nz, unl)                                     &
-            !$acc    firstprivate(a0, a1, a2, dtt, nvarb_f, wst_l, use_q0, use_q2, use_visc, has_w)
-            do I = 1, G%npoin
-               btp%ope2_ave_df(I) = btp%ope2_ave_df(I) + wst_l*(1.0 + qb_df(2,I)/init%pbprime_df(I))**2
+               !$acc parallel loop default(present) async(1) present(btp%qb0_df, btp%qb2_df, btp%rhs_btp_visc, &
+               !$acc                        btp%ope2_ave_df, btp%uvb_ave_df, btp%rhs_btp,                      &
+               !$acc                        btp%etacor_src_df, init%pbprime_df, init%kvector,                  &
+               !$acc                        mt%massinv, qb_df)                                                 &
+               !$acc    private(iv, qnew, rhs_k, inv_qb1, nx, ny, nz, unl)                                     &
+               !$acc    firstprivate(a0, a1, a2, dtt, nvarb_f, wst_l, use_q0, use_q2, use_visc, has_w,         &
+               !$acc                 save0, save2)
+               do I = 1, G%npoin
 
-               ! Momentum components u, v (, w)
-               inv_qb1 = 1.0 / qb_df(1,I)
-               !$acc loop seq
-               do iv = 3, nvarb_f
+                  ! Stage-start states: qb0 at stage 1, qb2 (after stage 2) at stage 3
+                  if (save0) then
+                     !$acc loop seq
+                     do iv = 1, nvarb_f
+                        btp%qb0_df(iv,I) = qb_df(iv,I)
+                     end do
+                  end if
 
-                  btp%uvb_ave_df(iv-2,I) = btp%uvb_ave_df(iv-2,I) + wst_l*(qb_df(iv,I) * inv_qb1)
-                  rhs_k = btp%rhs_btp(iv-1,I)
+                  if (save2) then
+                     !$acc loop seq
+                     do iv = 1, nvarb_f
+                        btp%qb2_df(iv,I) = qb_df(iv,I)
+                     end do
+                  end if
 
-                  if (use_visc) rhs_k = rhs_k + btp%rhs_btp_visc(iv-2,I)
-                  qnew = a1*qb_df(iv,I)
+                  btp%ope2_ave_df(I) = btp%ope2_ave_df(I) + wst_l*(1.0 + qb_df(2,I)/init%pbprime_df(I))**2
 
-                  if (use_q0) qnew = a0*btp%qb0_df(iv,I) + qnew
-                  if (use_q2) qnew = qnew + a2*btp%qb2_df(iv,I)
+                  ! Momentum components u, v (, w)
+                  inv_qb1 = 1.0 / qb_df(1,I)
+                  !$acc loop seq
+                  do iv = 3, nvarb_f
 
-                  qb_df(iv,I) = qnew + dtt * (mt%massinv(I) * rhs_k)
+                     btp%uvb_ave_df(iv-2,I) = btp%uvb_ave_df(iv-2,I) + wst_l*(qb_df(iv,I) * inv_qb1)
+                     rhs_k = btp%rhs_btp(iv-1,I)
+
+                     if (use_visc) rhs_k = rhs_k + btp%rhs_btp_visc(iv-2,I)
+                     qnew = a1*qb_df(iv,I)
+
+                     if (use_q0) qnew = a0*btp%qb0_df(iv,I) + qnew
+                     if (use_q2) qnew = qnew + a2*btp%qb2_df(iv,I)
+
+                     qb_df(iv,I) = qnew + dtt * (mt%massinv(I) * rhs_k)
+                  end do
+
+                  ! Mass, with the eta_cor source (zero without collocation)
+                  qnew = a1*qb_df(2,I)
+
+                  if (use_q0) qnew = a0*btp%qb0_df(2,I) + qnew
+                  if (use_q2) qnew = qnew + a2*btp%qb2_df(2,I)
+
+                  qb_df(2,I) = qnew + dtt * (mt%massinv(I) * (btp%rhs_btp(1,I) + btp%etacor_src_df(I)))
+                  qb_df(1,I) = qb_df(2,I) + init%pbprime_df(I)
+
+                  ! Sphere: remove the radial momentum
+                  if (has_w) then
+                     nx  = init%kvector(1,I)
+                     ny  = init%kvector(2,I)
+                     nz  = init%kvector(3,I)
+                     unl = qb_df(3,I)*nx + qb_df(4,I)*ny + qb_df(5,I)*nz
+                     qb_df(3,I) = qb_df(3,I) - unl*nx
+                     qb_df(4,I) = qb_df(4,I) - unl*ny
+                     qb_df(5,I) = qb_df(5,I) - unl*nz
+                  end if
+
                end do
+               !$acc end parallel loop
 
-               ! Mass, with the eta_cor source (zero without collocation)
-               qnew = a1*qb_df(2,I)
-
-               if (use_q0) qnew = a0*btp%qb0_df(2,I) + qnew
-               if (use_q2) qnew = qnew + a2*btp%qb2_df(2,I)
-
-               qb_df(2,I) = qnew + dtt * (mt%massinv(I) * (btp%rhs_btp(1,I) + btp%etacor_src_df(I)))
-               qb_df(1,I) = qb_df(2,I) + init%pbprime_df(I)
-
-               ! Sphere: remove the radial momentum
-               if (has_w) then
-                  nx  = init%kvector(1,I)
-                  ny  = init%kvector(2,I)
-                  nz  = init%kvector(3,I)
-                  unl = qb_df(3,I)*nx + qb_df(4,I)*ny + qb_df(5,I)*nz
-                  qb_df(3,I) = qb_df(3,I) - unl*nx
-                  qb_df(4,I) = qb_df(4,I) - unl*ny
-                  qb_df(5,I) = qb_df(5,I) - unl*nz
-               end if
-            end do
-            !$acc end parallel loop
+            end if
 
             call btp_mom_boundary_df(G, b, mf, init, inp, qb_df)
-
-            if (inp%kstages == 5 .and. ik == 2) then
-               !$acc kernels default(present) async(1) present(btp%qb2_df, qb_df)
-               btp%qb2_df = qb_df
-               !$acc end kernels
-            end if
 
          end do
 
