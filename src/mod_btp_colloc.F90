@@ -17,12 +17,23 @@ module mod_btp_colloc
 
    public :: btp_colloc_check, btp_colloc_begin, create_rhs_btp_colloc, &
              btp_colloc_to_quad, btp_colloc_set_etacor, btp_colloc_flux_match, &
-             btp_colloc_flux_match_quad
+             btp_colloc_flux_match_quad, btp_colloc_rk_stage
 
    real    :: colloc_ninv     = 1.0      ! 1/(number of sub-stages): sums -> averages
    real    :: wst             = 1.0      ! SSPRK weight of the current stage
    logical :: colloc_geom_set = .false.  ! GPU pair geometry is set
    logical :: colloc_gather_set = .false. ! GPU face-gather table is set
+
+   ! SSPRK update fused into the GPU volume kernel (set per stage by btp_colloc_rk_stage)
+   logical :: rk_fused  = .false.        ! volume kernel also updates qb_df
+   real    :: rk_a0     = 0.0            ! stage coefficients of qb0, qb, qb2
+   real    :: rk_a1     = 1.0
+   real    :: rk_a2     = 0.0
+   real    :: rk_dtt    = 0.0            ! stage time step
+   logical :: rk_use_q0 = .false.        ! a0 /= 0
+   logical :: rk_use_q2 = .false.        ! a2 /= 0
+   logical :: rk_save0  = .false.        ! store qb0 (stage-start state of the sub-step)
+   logical :: rk_save2  = .false.        ! store qb2 (state after stage 2, 5-stage SSPRK)
 
 contains
 
@@ -193,6 +204,28 @@ contains
 
    end subroutine btp_colloc_begin
 
+   subroutine btp_colloc_rk_stage(fused, a0, a1, a2, dtt, use_q0, use_q2, save0, save2)
+
+      ! SSPRK stage for the update fused into the GPU volume kernel. With fused = .false.
+      ! the volume kernel stores rhs_btp and ti_barotropic_ssprk_mlswe does the update.
+
+      implicit none
+
+      logical, intent(in) :: fused, use_q0, use_q2, save0, save2
+      real,    intent(in) :: a0, a1, a2, dtt
+
+      rk_fused  = fused
+      rk_a0     = a0
+      rk_a1     = a1
+      rk_a2     = a2
+      rk_dtt    = dtt
+      rk_use_q0 = use_q0
+      rk_use_q2 = use_q2
+      rk_save0  = save0
+      rk_save2  = save2
+
+   end subroutine btp_colloc_rk_stage
+
    subroutine create_rhs_btp_colloc(G, inp, b, mf, par, btp, init, ref, mpic, tsp, mt, ik, &
                                     rhs_btp, qb_df, qprime_df)
 
@@ -225,9 +258,9 @@ contains
       type(metrics),          intent(in)    :: mt
       integer,                intent(in)    :: ik
 
-      real, dimension(inp%nvar_btp-1,G%npoin),           intent(out) :: rhs_btp
-      real, dimension(inp%nvar_btp,G%npoin),             intent(in)  :: qb_df
-      real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in)  :: qprime_df
+      real, dimension(inp%nvar_btp-1,G%npoin),           intent(out)   :: rhs_btp
+      real, dimension(inp%nvar_btp,G%npoin),             intent(inout) :: qb_df   ! updated when rk_fused
+      real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in)    :: qprime_df
 
       ! Stage weight in the time averages
       wst = real(inp%kstages) * init%ssprk_w(ik)
@@ -239,7 +272,8 @@ contains
       ! 2. Volume terms, 3. local face fluxes
       if (inp%lgpu_kernels) then
          ! GPU: the face kernel stores the face fluxes; the volume kernel then adds them
-         ! at each node in a fixed order (no atomics, run-to-run reproducible)
+         ! at each node in a fixed order (no atomics, run-to-run reproducible). With
+         ! rk_fused it also does the SSPRK update of the node instead of storing rhs_btp.
          if (.not. colloc_gather_set) then
             call btp_colloc_gather_setup(G, b, mf, btp)
             colloc_gather_set = .true.
@@ -955,7 +989,7 @@ contains
       npoin_l = G%npoin
       dt_l    = inp%dt
 
-      !$acc parallel loop default(present) gang vector present(q_df, qb_df, mt%massinv, btp%etacor_src_df) &
+      !$acc parallel loop default(present) gang vector async(1) present(q_df, qb_df, mt%massinv, btp%etacor_src_df) &
       !$acc    firstprivate(dt_l)
       do I = 1, npoin_l
          btp%etacor_src_df(I) = (sum(q_df(1,I,:)) - qb_df(1,I)) / (dt_l * mt%massinv(I))
@@ -1289,8 +1323,8 @@ contains
       type(tensor_CS), intent(in)    :: tsp
       type(metrics),   intent(in)    :: mt
 
-      real, dimension(inp%nvar_btp,G%npoin),   intent(in)  :: qb_df
-      real, dimension(inp%nvar_btp-1,G%npoin), intent(out) :: rhs_btp
+      real, dimension(inp%nvar_btp,G%npoin),   intent(inout) :: qb_df     ! updated when rk_fused
+      real, dimension(inp%nvar_btp-1,G%npoin), intent(out)   :: rhs_btp   ! not stored when rk_fused
 
       real    :: sc_x, sc_y, sc_z, Hq, qu, quv, qvu, qv, quz, qvz, qwu, qwv, qw, H_b
       real    :: wq, tb_u, tb_v, tb_w, ope, ope2, g_l, wst_l
@@ -1308,6 +1342,11 @@ contains
       real    :: cd_l, alpha_bot_l
       logical :: has_w
 
+      ! Fused SSPRK update (rk_fused)
+      real    :: a0_l, a1_l, a2_l, dtt_l, inv_qb1, qnew, unl, nx, ny, nz
+      integer :: iv, nvar_l
+      logical :: fuse_l, use_q0_l, use_q2_l, save0_l, save2_l
+
       botfr_l     = inp%botfr
       cd_l        = real(inp%cd_mlswe)
       alpha_bot_l = real(init%alpha_mlswe(inp%nlayers))
@@ -1321,6 +1360,17 @@ contains
       nlayers_l   = inp%nlayers
       neq = 3
       if (has_w) neq = 4
+
+      nvar_l   = inp%nvar_btp
+      fuse_l   = rk_fused
+      a0_l     = rk_a0
+      a1_l     = rk_a1
+      a2_l     = rk_a2
+      dtt_l    = rk_dtt
+      use_q0_l = rk_use_q0
+      use_q2_l = rk_use_q2
+      save0_l  = rk_save0
+      save2_l  = rk_save2
 
       ! Thickness check (off: host sync each substep)
       ! call check_btp_thickness(b, G, inp, qb_df, 'btp_colloc_volume_gpu')
@@ -1511,9 +1561,13 @@ contains
       !$acc parallel loop default(present) gang vector collapse(3) async(1)                       &
       !$acc    present(G%intma, b%dpsix, b%dpsiy, b%wglx, b%wgly, btp%colloc_flux_df,             &
       !$acc            btp%ope_pp_df, btp%bcl_dalpha, btp%colloc_jac_df, btp%colloc_h_e,          &
-      !$acc            btp%colloc_h_n, rhs_btp, btp%colloc_gather_df, btp%colloc_face_flux_df)    &
-      !$acc    private(Iq, I, l, m, r1, r2, r3, r4, ji1, ji2, ji3, H_bcl_qij, f_ij, fi, iqf, ifc) &
-      !$acc    firstprivate(has_w, nglx_l, ngly_l, nlayers_l, ngl_l)
+      !$acc            btp%colloc_h_n, rhs_btp, btp%colloc_gather_df, btp%colloc_face_flux_df,    &
+      !$acc            qb_df, btp%qb0_df, btp%qb2_df, btp%ope2_ave_df, btp%uvb_ave_df,            &
+      !$acc            btp%etacor_src_df, init%pbprime_df, init%kvector, mt%massinv)             &
+      !$acc    private(Iq, I, l, m, r1, r2, r3, r4, ji1, ji2, ji3, H_bcl_qij, f_ij, fi, iqf, ifc, &
+      !$acc            iv, inv_qb1, qnew, unl, nx, ny, nz)                                       &
+      !$acc    firstprivate(has_w, nglx_l, ngly_l, nlayers_l, ngl_l, nvar_l, fuse_l, wst_l,      &
+      !$acc                 a0_l, a1_l, a2_l, dtt_l, use_q0_l, use_q2_l, save0_l, save2_l)
       do ie = 1, nelem_l
          do ky = 1, ngly_l
             do kx = 1, nglx_l
@@ -1619,11 +1673,78 @@ contains
 
                end do
 
-               ! Store RHS
-               rhs_btp(1, Iq) = r1
-               rhs_btp(2, Iq) = r2
-               rhs_btp(3, Iq) = r3
-               if (has_w) rhs_btp(4, Iq) = r4
+               if (.not. fuse_l) then
+
+                  ! Store RHS
+                  rhs_btp(1, Iq) = r1
+                  rhs_btp(2, Iq) = r2
+                  rhs_btp(3, Iq) = r3
+                  if (has_w) rhs_btp(4, Iq) = r4
+
+               else
+
+                  ! SSPRK update of this node, as the update kernel in ti_barotropic_ssprk_mlswe
+                  ! (mod_rk_mlswe): same operations in the same order. Keep the two in step.
+
+                  ! Stage-start states: qb0 at stage 1, qb2 (after stage 2) at stage 3
+                  if (save0_l) then
+                     !$acc loop seq
+                     do iv = 1, nvar_l
+                        btp%qb0_df(iv,Iq) = qb_df(iv,Iq)
+                     end do
+                  end if
+
+                  if (save2_l) then
+                     !$acc loop seq
+                     do iv = 1, nvar_l
+                        btp%qb2_df(iv,Iq) = qb_df(iv,Iq)
+                     end do
+                  end if
+
+                  btp%ope2_ave_df(Iq) = btp%ope2_ave_df(Iq) + wst_l*(1.0 + qb_df(2,Iq)/init%pbprime_df(Iq))**2
+
+                  ! Momentum u, v (, w)
+                  inv_qb1 = 1.0 / qb_df(1,Iq)
+
+                  btp%uvb_ave_df(1,Iq) = btp%uvb_ave_df(1,Iq) + wst_l*(qb_df(3,Iq) * inv_qb1)
+                  qnew = a1_l*qb_df(3,Iq)
+                  if (use_q0_l) qnew = a0_l*btp%qb0_df(3,Iq) + qnew
+                  if (use_q2_l) qnew = qnew + a2_l*btp%qb2_df(3,Iq)
+                  qb_df(3,Iq) = qnew + dtt_l * (mt%massinv(Iq) * r2)
+
+                  btp%uvb_ave_df(2,Iq) = btp%uvb_ave_df(2,Iq) + wst_l*(qb_df(4,Iq) * inv_qb1)
+                  qnew = a1_l*qb_df(4,Iq)
+                  if (use_q0_l) qnew = a0_l*btp%qb0_df(4,Iq) + qnew
+                  if (use_q2_l) qnew = qnew + a2_l*btp%qb2_df(4,Iq)
+                  qb_df(4,Iq) = qnew + dtt_l * (mt%massinv(Iq) * r3)
+
+                  if (has_w) then
+                     btp%uvb_ave_df(3,Iq) = btp%uvb_ave_df(3,Iq) + wst_l*(qb_df(5,Iq) * inv_qb1)
+                     qnew = a1_l*qb_df(5,Iq)
+                     if (use_q0_l) qnew = a0_l*btp%qb0_df(5,Iq) + qnew
+                     if (use_q2_l) qnew = qnew + a2_l*btp%qb2_df(5,Iq)
+                     qb_df(5,Iq) = qnew + dtt_l * (mt%massinv(Iq) * r4)
+                  end if
+
+                  ! Mass, with the eta_cor source
+                  qnew = a1_l*qb_df(2,Iq)
+                  if (use_q0_l) qnew = a0_l*btp%qb0_df(2,Iq) + qnew
+                  if (use_q2_l) qnew = qnew + a2_l*btp%qb2_df(2,Iq)
+                  qb_df(2,Iq) = qnew + dtt_l * (mt%massinv(Iq) * (r1 + btp%etacor_src_df(Iq)))
+                  qb_df(1,Iq) = qb_df(2,Iq) + init%pbprime_df(Iq)
+
+                  ! Sphere: remove the radial momentum
+                  if (has_w) then
+                     nx  = init%kvector(1,Iq)
+                     ny  = init%kvector(2,Iq)
+                     nz  = init%kvector(3,Iq)
+                     unl = qb_df(3,Iq)*nx + qb_df(4,Iq)*ny + qb_df(5,Iq)*nz
+                     qb_df(3,Iq) = qb_df(3,Iq) - unl*nx
+                     qb_df(4,Iq) = qb_df(4,Iq) - unl*ny
+                     qb_df(5,Iq) = qb_df(5,Iq) - unl*nz
+                  end if
+
+               end if
 
             end do
          end do

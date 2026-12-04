@@ -57,12 +57,12 @@ subroutine ti_lsrk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, 
   nominal_N_btp = init%N_btp ! ES changes it per stage
 
   ! Stage-0 qb_df
-  !$acc kernels default(present) present(bcl%qbp_df, qb_df)
+  !$acc kernels default(present) async(1) present(bcl%qbp_df, qb_df)
   bcl%qbp_df = qb_df
   !$acc end kernels
 
   ! Stage-0 layer state
-  !$acc kernels default(present) present(bcl%q0_df, q_df)
+  !$acc kernels default(present) async(1) present(bcl%q0_df, q_df)
   bcl%q0_df = q_df
   !$acc end kernels
 
@@ -95,7 +95,7 @@ subroutine ti_lsrk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, 
 
     elseif (.not. inp%rk_bcl_FS) then
       ! ES: BTP from stage-0 qb_df each stage
-      !$acc kernels default(present) present(qb_df, bcl%qbp_df)
+      !$acc kernels default(present) async(1) present(qb_df, bcl%qbp_df)
       qb_df      = bcl%qbp_df
       !$acc end kernels
       init%N_btp = max(1, ceiling(dtt / inp%dt_btp))
@@ -108,7 +108,7 @@ subroutine ti_lsrk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, 
     call create_rhs_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, bcl%rhs_bcl, bcl%qprime_df, q_df)
 
     ! LSRK3 update q = q0 + dtt*rhs
-    !$acc parallel loop default(present) gang vector collapse(2) present(q_df, bcl%q0_df, bcl%rhs_bcl) &
+    !$acc parallel loop default(present) gang vector collapse(2) async(1) present(q_df, bcl%q0_df, bcl%rhs_bcl) &
     !$acc    firstprivate(dtt, has_w)
     do k = 1, inp%nlayers
       do I = 1, G%npoin
@@ -130,7 +130,8 @@ subroutine ti_lsrk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, 
     call extract_velocity(G, inp, b, mt, tsp, init, bcl, bcl%uv_df, q_df, qb_df)
 
     ! Momentum from the corrected velocity
-    !$acc parallel loop default(present) gang vector collapse(2) present(q_df, bcl%uv_df) firstprivate(has_w)
+    !$acc parallel loop default(present) gang vector collapse(2) async(1) present(q_df, bcl%uv_df) &
+    !$acc    firstprivate(has_w)
     do k = 1, inp%nlayers
       do I = 1, G%npoin
         q_df(2,I,k) = bcl%uv_df(1,I,k) * q_df(1,I,k)
@@ -151,5 +152,8 @@ subroutine ti_lsrk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, 
 
   ! Implicit inter-layer viscosity (ad_mlswe > 0), once per step
   call bcl_apply_implicit_vertical_viscosity(G, inp, b, mf, init, tsp, mt, bcl, q_df, qb_df)
+
+  ! Queue 1 work of the step done before returning
+  !$acc wait(1)
 
 end subroutine ti_lsrk3_bcl

@@ -57,7 +57,7 @@ contains
         npoin_l   = G%npoin
         nvarb_l   = inp%nvar_bcl
 
-        !$acc kernels default(present) present(bcl%rhs_visc_bcl)
+        !$acc kernels default(present) async(1) present(bcl%rhs_visc_bcl)
         bcl%rhs_visc_bcl = 0.0
         !$acc end kernels
 
@@ -71,7 +71,7 @@ contains
         ! bcl_create_laplacian every call; rhs_visc_bcl = (visc+nu_smag)*massinv*L(q).
         if (inp%method_visc > 0) call bcl_create_laplacian(G, inp, b, mf, par, btp, bcl, ref, mpic, mt, tsp, bcl%rhs_visc_bcl)
 
-        !$acc parallel loop default(present) gang collapse(2)                      &
+        !$acc parallel loop default(present) gang collapse(2) async(1)             &
         !$acc    present(rhs, bcl%rhs_visc_bcl, mt%massinv) private(iv, visc_term) &
         !$acc    firstprivate(nlayers_l, npoin_l, nvarb_l)
         do k = 1, nlayers_l

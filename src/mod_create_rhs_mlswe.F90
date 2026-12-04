@@ -262,6 +262,9 @@ contains
 
         call poslimiter(b, G, inp, mt, q_df, init%alpha_mlswe)
 
+        ! poslimiter runs on queue 1
+        !$acc wait(1)
+
     end subroutine bcl_apply_implicit_vertical_viscosity
 
     subroutine create_rhs_dynamics_volume_bcl_qp(G, inp, b, btp, bcl, init, tsp, rhs, qprime_df, q_df)
@@ -1566,7 +1569,7 @@ contains
         !$acc              bcl%sf_gl, bcl%sf_gr, bcl%face_gather, bcl%sf_bd)
 
         ! One thread per (face, quadrature point)
-        !$acc parallel loop gang vector                                 &
+        !$acc parallel loop gang vector async(1)                        &
         !$acc   private(qbl, qbr, ql, qr, pfl, pfr, pfl1, pfr1, iv, s_fdp, s_fu, s_fv, s_fw,                                       &
         !$acc           s_adl, s_adr,                                                                &
         !$acc           uu_dp_flux_deficit, vv_dp_flux_deficit, ww_dp_flux_deficit, dp_deficit,      &
@@ -1980,7 +1983,7 @@ contains
         ! xi-face, then of its eta-face, in a fixed order, so the result is reproducible.
         ! Each term is (wq*hi)*flux as in the former atomic scatter. MPI faces are left to
         ! create_nbhs_face_bcl_sphere.
-        !$acc parallel loop gang vector collapse(2) private(l, fi, fn, fface, fq, ifq, wh, r1, r2, r3, r4)
+        !$acc parallel loop gang vector collapse(2) async(1) private(l, fi, fn, fface, fq, ifq, wh, r1, r2, r3, r4)
         do k = 1, nlayers_f
             do I = 1, npoin_f
 
@@ -2041,6 +2044,9 @@ contains
             end do
         end do
         !$acc end parallel loop
+
+        ! The MPI face kernel that follows runs synchronously on rhs
+        !$acc wait(1)
 
         !$acc end data
 

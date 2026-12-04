@@ -188,6 +188,7 @@ subroutine ti_2levels_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt
    q_df_temp=q_df
    !$acc end kernels
    call poslimiter(b,G,inp,mt,q_df_temp,init%alpha_mlswe)
+   !$acc wait(1)   ! poslimiter runs on queue 1
    !$acc kernels present(q_df_temp,q_df)
    q_df(1,:,:)=q_df_temp(1,:,:)
    !$acc end kernels
