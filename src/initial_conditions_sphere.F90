@@ -40,6 +40,10 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
    real :: oloni, olati, olonc, olatc, rlon, rlat, beta
    real :: tolon, tolat, talon, talat, alon, alat, alpha
    real :: hs0, rs, u0, atol
+   real :: lonw, lone, latn, lats      ! sphere_sector basin walls (rad)
+   real :: h_max, h_edge, slope_scale  ! spoon depth (m), wall depth (m), north shoaling scale (m)
+   real :: d0, depth, tau0, tau        ! spoon normalisation (m), local depth (m), wind stress (Pa)
+   real :: delta_corner, h_film        ! corner rounding (m), initial lower-layer film (m)
 
    ! External rotation functions (defined at bottom of this file).
    real :: f_rot1, f_rot2, b_rot1, b_rot2
@@ -417,6 +421,62 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
 
       z_interface(:,nlayers+1) = zbot_df(:)
 
+   case ('double_gyre_sph') ! Wind-driven two-layer double gyre in a closed lon-lat basin:
+                             ! setup of Zhang et al. (2026, JAMES, Sec. 3.2).
+                             ! Basin = xdims (lon) x ydims (lat), e.g. 0-22E, 30-50N.
+                             ! Spoon bottom: sin-shaped shoaling to h_edge at the west/east walls,
+                             ! exponential shoaling to h_edge at the north wall, clipped at h_max.
+                             ! Interface at -h_max/2, lowered to a film h_film above shallower bottom.
+                             ! At rest; zonal wind tau0 (1 - cos(2 pi (lat - lats)/(latn - lats))).
+
+      if (trim(inp%geometry_type) /= 'sphere_sector') &
+         error stop "double_gyre_sph requires geometry_type = 'sphere_sector'"
+      if (nlayers /= 2) error stop "double_gyre_sph requires nlayers = 2"
+
+      lonw         = inp%xdims(1)*pi/180.0
+      lone         = inp%xdims(2)*pi/180.0
+      lats         = inp%ydims(1)*pi/180.0
+      latn         = inp%ydims(2)*pi/180.0
+      h_max        = 2000.0
+      h_edge       = 100.0
+      slope_scale  = 4.0e5
+      tau0         = inp%double_gyre_tau0
+      delta_corner = 30.0
+      h_film       = max(1.0, inp%dry_cutoff)
+
+      ! Interface reduced gravity g' = 0.0098 m s-2
+      alpha_mlswe(1) = 1.0/1000.0
+      alpha_mlswe(2) = 1.0/1001.0
+
+      ! Spoon normalisation: h_max at the basin centre; deeper parts are clipped
+      d0 = (h_max - h_edge) / (1.0 - exp(-0.5*(latn - lats)*earth_radius/slope_scale))**2
+
+      ! Bottom depth and wind stress
+      do I1 = 1, npoin
+         x = G%coord(1,I1)
+         y = G%coord(2,I1)
+         z = G%coord(3,I1)
+         olon = atan2(y, x)
+         olat = asin(z/sqrt(x*x + y*y + z*z))
+         olon = 0.5*(lonw + lone) + modulo(olon - 0.5*(lonw + lone) + pi, 2.0*pi) - pi
+
+         depth = h_edge + d0*sin(pi*(olon - lonw)/(lone - lonw)) * &
+                 (1.0 - exp((olat - latn)*earth_radius/slope_scale))
+         zbot_df(I1) = -(h_max - delta_corner*softplus((h_max - depth)/delta_corner))
+
+         tau = tau0*(1.0 - cos(2.0*pi*(olat - lats)/(latn - lats)))
+         tau_wind_df(1,I1) = -tau*sin(olon)
+         tau_wind_df(2,I1) =  tau*cos(olon)
+      end do
+
+      ! Interfaces: smooth max(-h_max/2, zbot + h_film)
+      z_interface(:,1) = 0.0
+      do I1 = 1, npoin
+         z_interface(I1,2) = zbot_df(I1) + h_film + delta_corner * &
+              softplus((-0.5*h_max - zbot_df(I1) - h_film)/delta_corner)
+      end do
+      z_interface(:,nlayers+1) = zbot_df(:)
+
    case default
       print *, "Unknown sphere test case: ", trim(inp%test_case)
       stop
@@ -472,6 +532,14 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
       qb_df(5,:) = qb_df(5,:) + q_df(4,:,k)
    end do
    qb_df(2,:) = qb_df(1,:) - pbprime_df(:)
+
+contains
+
+   !> log(1 + exp(t)), overflow-safe; delta*softplus(t/delta) is a smooth max(t, 0)
+   real function softplus(t)
+      real, intent(in) :: t
+      softplus = max(t, 0.0) + log(1.0 + exp(-abs(t)))
+   end function softplus
 
 end subroutine initial_conditions_sphere
 

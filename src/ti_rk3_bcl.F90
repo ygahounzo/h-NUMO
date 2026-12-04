@@ -90,10 +90,17 @@ subroutine ti_rk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, q_
     ! Chen APE force (c_APE > 0)
     call ape_stage(G, b, inp, mf, par, ref, tsp, init%alpha_mlswe, init%zbot_df, bcl%q1_df)
 
+    ! Held BTP Laplacian: the stage state, as for the layer coefficients above
+    if (inp%lbtp_visc_held) then
+      !$acc kernels present(bcl%qb_visc_df, qb_df)
+      bcl%qb_visc_df = qb_df
+      !$acc end kernels
+    end if
+
     if (ik == 1 .and. inp%rk_bcl_FS) then
       ! FS: BTP at stage 1 only
       call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, &
-                                      qb_df, bcl%qprime_df, inp%dt_btp)
+                                      qb_df, bcl%qprime_df, inp%dt_btp, bcl%qb_visc_df)
 
     elseif (.not. inp%rk_bcl_FS) then
       ! ES: BTP over the full dt from stage-0 qb_df
@@ -101,7 +108,7 @@ subroutine ti_rk3_bcl(G, inp, b, mf, par, btp, bcl, init, ref, mpic, tsp, mt, q_
       qb_df      = bcl%qbp_df
       !$acc end kernels
       call ti_barotropic_ssprk_mlswe(G, inp, b, mf, par, init, ref, mpic, mt, tsp, btp, &
-                                      qb_df, bcl%qprime_df, inp%dt_btp)
+                                      qb_df, bcl%qprime_df, inp%dt_btp, bcl%qb_visc_df)
     endif
 
     ! Baroclinic RHS

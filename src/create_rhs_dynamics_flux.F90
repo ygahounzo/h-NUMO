@@ -680,6 +680,7 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
    use mod_initial,   only: initial
    use mod_ref,       only: mref
    use mod_constants, only: gravity
+   use mod_bcl_dissipation, only: internal_wave_diss
 
    implicit none
 
@@ -713,12 +714,17 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
    real :: p_intersect_bot, p_intersect_top, H_corr1, p_inc1
    real :: flux, flux_x, flux_y
    real, parameter :: eps1 = 1.0e-20
+   real :: bd_dp(2,inp%nlayers)                 ! left/right layer thickness for the penalty speed
+   real :: bd_factor, bd_dry                    ! bcl_diss_fac, dry floor (m)
+   real :: diss, pen_dp, pen_u, pen_v           ! penalty coefficient and per-variable penalties
 
    ngl_f         = b%ngl
    nq_f          = b%nq
    nlayers_f     = inp%nlayers
    nvarb_f       = inp%nvar_bcl
    nboun_valid_f = ref%nboun_valid
+   bd_factor     = inp%bcl_diss_fac
+   bd_dry        = inp%dry_cutoff
 
    !$acc data present(ref%face_pack_list, G%face, G%intma,                        &
    !$acc              mf%imapl, mf%normal_vector_q, mf%jac_faceq,                 &
@@ -741,8 +747,9 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
    !$acc           z_intersect_top, z_intersect_bot, dz_intersect,                 &
    !$acc           H_r_plus, H_r_minus, p_intersect_bot, p_intersect_top,          &
    !$acc           H_corr1, p_inc1, flux, flux_x, flux_y,                          &
+   !$acc           bd_dp, diss, pen_dp, pen_u, pen_v,                              &
    !$acc           kk, iquad, k, ktemp, n, ivar, iface, el, il, jl, kl, I)        &
-   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f)
+   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, bd_factor, bd_dry)
    do kk = 1, nboun_valid_f
 
       iface = ref%face_pack_list(kk)
@@ -799,6 +806,28 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
                dp_flux(2,k)  = vv * dpr;  udp_flux(2,k) = vv*(ur*dpr);  vdp_flux(2,k) = vv*(vr*dpr)
             end if
          end do  ! k
+
+         ! Internal-wave LLF penalty (bcl_diss_fac)
+         if (bd_factor > 0.0) then
+            !$acc loop seq
+            do k = 1, nlayers_f
+               bd_dp(1,k) = dp_lr_l(k)
+               bd_dp(2,k) = dp_lr_r(k)
+            end do
+            diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, bd_dp, bd_factor, bd_dry, gravity)
+            !$acc loop seq
+            do k = 1, nlayers_f
+               pen_dp = diss*(dp_lr_l(k) - dp_lr_r(k))
+               pen_u  = diss*(udpl(k) - udpr(k))
+               pen_v  = diss*(vdpl(k) - vdpr(k))
+               dp_flux(1,k)  = dp_flux(1,k)  + nxl*pen_dp
+               udp_flux(1,k) = udp_flux(1,k) + nxl*pen_u
+               vdp_flux(1,k) = vdp_flux(1,k) + nxl*pen_v
+               dp_flux(2,k)  = dp_flux(2,k)  + nyl*pen_dp
+               udp_flux(2,k) = udp_flux(2,k) + nyl*pen_u
+               vdp_flux(2,k) = vdp_flux(2,k) + nyl*pen_v
+            end do
+         end if
 
          uu_dp_flux_deficit(1) = btp%Qu_face_ave(1,iquad,iface) - sum(udp_flux(1,:))
          uu_dp_flux_deficit(2) = btp%Qu_face_ave(2,iquad,iface) - sum(udp_flux(2,:))
@@ -944,6 +973,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    use mod_initial,   only: initial
    use mod_ref,       only: mref
    use mod_constants, only: gravity
+   use mod_bcl_dissipation, only: internal_wave_diss
 
    implicit none
 
@@ -977,6 +1007,9 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    real :: p_intersect_bot, p_intersect_top, H_corr1, p_inc1
    real :: flux, flux_x, flux_y, flux_z
    real, parameter :: eps1 = 1.0e-20
+   real :: bd_dp(2,inp%nlayers)                 ! left/right layer thickness for the penalty speed
+   real :: bd_factor, bd_dry                    ! bcl_diss_fac, dry floor (m)
+   real :: diss, pen_dp, pen_u, pen_v, pen_w    ! penalty coefficient and per-variable penalties
    logical :: is_dry_l, is_dry_r
 
    ngl_f         = b%ngl
@@ -984,6 +1017,8 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    nlayers_f     = inp%nlayers
    nvarb_f       = inp%nvar_bcl
    nboun_valid_f = ref%nboun_valid
+   bd_factor     = inp%bcl_diss_fac
+   bd_dry        = inp%dry_cutoff
 
    !$acc data present(ref%face_pack_list, G%face, G%intma,                        &
    !$acc              mf%imapl, mf%normal_vector_q, mf%jac_faceq,                 &
@@ -1007,8 +1042,9 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    !$acc           z_intersect_top, z_intersect_bot, dz_intersect,                 &
    !$acc           H_r_plus, H_r_minus, p_intersect_bot, p_intersect_top,          &
    !$acc           H_corr1, p_inc1, flux, flux_x, flux_y, flux_z,                  &
+   !$acc           bd_dp, diss, pen_dp, pen_u, pen_v, pen_w,                       &
    !$acc           kk, iquad, k, ktemp, n, ivar, iface, el, il, jl, kl, I)        &
-   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f)
+   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, bd_factor, bd_dry)
    do kk = 1, nboun_valid_f
 
       iface = ref%face_pack_list(kk)
@@ -1091,6 +1127,35 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
                dp_flux(3,k)  = ww * dpr;  udp_flux(3,k) = ww*udpr(k);  vdp_flux(3,k) = ww*vdpr(k);  wdp_flux(3,k) = ww*wdpr(k)
             end if
          end do  ! k
+
+         ! Internal-wave LLF penalty (bcl_diss_fac)
+         if (bd_factor > 0.0) then
+            !$acc loop seq
+            do k = 1, nlayers_f
+               bd_dp(1,k) = dp_lr_l(k)
+               bd_dp(2,k) = dp_lr_r(k)
+            end do
+            diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, bd_dp, bd_factor, bd_dry, gravity)
+            !$acc loop seq
+            do k = 1, nlayers_f
+               pen_dp = diss*(dp_lr_l(k) - dp_lr_r(k))
+               pen_u  = diss*(udpl(k) - udpr(k))
+               pen_v  = diss*(vdpl(k) - vdpr(k))
+               pen_w  = diss*(wdpl(k) - wdpr(k))
+               dp_flux(1,k)  = dp_flux(1,k)  + nxl*pen_dp
+               udp_flux(1,k) = udp_flux(1,k) + nxl*pen_u
+               vdp_flux(1,k) = vdp_flux(1,k) + nxl*pen_v
+               wdp_flux(1,k) = wdp_flux(1,k) + nxl*pen_w
+               dp_flux(2,k)  = dp_flux(2,k)  + nyl*pen_dp
+               udp_flux(2,k) = udp_flux(2,k) + nyl*pen_u
+               vdp_flux(2,k) = vdp_flux(2,k) + nyl*pen_v
+               wdp_flux(2,k) = wdp_flux(2,k) + nyl*pen_w
+               dp_flux(3,k)  = dp_flux(3,k)  + nzl*pen_dp
+               udp_flux(3,k) = udp_flux(3,k) + nzl*pen_u
+               vdp_flux(3,k) = vdp_flux(3,k) + nzl*pen_v
+               wdp_flux(3,k) = wdp_flux(3,k) + nzl*pen_w
+            end do
+         end if
 
          uu_dp_flux_deficit(1) = btp%Qu_face_ave(1,iquad,iface) - sum(udp_flux(1,:))
          uu_dp_flux_deficit(2) = btp%Qu_face_ave(2,iquad,iface) - sum(udp_flux(2,:))
@@ -1253,6 +1318,8 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
    use mod_ref,       only: mref
 
    use mod_initial, only: initial
+   use mod_constants, only: gravity
+   use mod_bcl_dissipation, only: internal_wave_diss
 
    implicit none
 
@@ -1280,6 +1347,7 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
    real, dimension(inp%nvar_bcl) :: ql, qr
    real, dimension(inp%nvar_bcl,b%nq) :: qbl, qbr
    real, parameter :: eps = 1.0e-10
+   real :: bd_factor, bd_dry, diss, pen_dp      ! bcl_diss_fac, dry floor (m), penalty coefficient, penalty
    integer :: ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f
 
    ngl_f         = b%ngl
@@ -1287,6 +1355,8 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
    nlayers_f     = inp%nlayers
    nvarb_f       = inp%nvar_bcl
    nboun_valid_f = ref%nboun_valid
+   bd_factor     = inp%bcl_diss_fac
+   bd_dry        = inp%dry_cutoff
 
    ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
@@ -1297,8 +1367,9 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
    !$acc parallel loop gang                                                     &
    !$acc   private(ql, qr, qbl, qbr, flux_edge_u, flux_edge_v, dp_lr, dp_deficit, &
    !$acc           k, iface, iquad, el, il, jl, I, kl, n, ivar, index,          &
-   !$acc           wq, nxl, nyl, hi, dpl, dpr, uu, vv, flux, ul, ur, vl, vr, weight) &
-   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f)
+   !$acc           wq, nxl, nyl, hi, dpl, dpr, uu, vv, flux, ul, ur, vl, vr, weight, &
+   !$acc           diss, pen_dp)                                                &
+   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, bd_factor, bd_dry)
    do kk = 1, nboun_valid_f
 
       iface = ref%face_pack_list(kk)
@@ -1362,6 +1433,17 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
             endif
 
          end do ! k
+
+         ! Internal-wave LLF penalty (bcl_diss_fac)
+         if (bd_factor > 0.0) then
+            diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, dp_lr, bd_factor, bd_dry, gravity)
+            !$acc loop seq
+            do k = 1, nlayers_f
+               pen_dp = diss*(dp_lr(1,k) - dp_lr(2,k))
+               flux_edge_u(iquad,k) = flux_edge_u(iquad,k) + nxl*pen_dp
+               flux_edge_v(iquad,k) = flux_edge_v(iquad,k) + nyl*pen_dp
+            end do
+         end if
 
          dp_deficit(1) = btp%btp_mass_flux_face_ave(1,iquad,iface) - sum(flux_edge_u(iquad,:))
          dp_deficit(2) = btp%btp_mass_flux_face_ave(2,iquad,iface) - sum(flux_edge_v(iquad,:))
@@ -1428,6 +1510,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    use mod_initial,   only: initial
    use mod_ref,       only: mref
    use mod_constants, only: gravity
+   use mod_bcl_dissipation, only: internal_wave_diss
 
    implicit none
 
@@ -1459,6 +1542,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    logical :: is_dry_l, is_dry_r
    integer :: ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f
    real    :: dry_cutoff_l
+   real    :: bd_factor, diss, pen_dp           ! bcl_diss_fac, penalty coefficient, penalty
 
    ngl_f         = b%ngl
    nq_f          = b%nq
@@ -1466,6 +1550,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    nvarb_f       = inp%nvar_bcl
    nboun_valid_f = ref%nboun_valid
    dry_cutoff_l  = inp%dry_cutoff
+   bd_factor     = inp%bcl_diss_fac
 
    ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
@@ -1477,8 +1562,9 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    !$acc   private(ql, qr, qbl, qbr, dp_flux, dp_lr, dp_deficit, g_over_alpha, &
    !$acc           k, iface, iquad, el, il, jl, kl, I, n, ivar, index,         &
    !$acc           wq, nxl, nyl, nzl, hi, dpl, dpr, uu, vv, ww, un,            &
-   !$acc           ul, ur, vl, vr, wl, wr, flux, weight, is_dry_l, is_dry_r)   &
-   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, dry_cutoff_l)
+   !$acc           ul, ur, vl, vr, wl, wr, flux, weight, is_dry_l, is_dry_r,   &
+   !$acc           diss, pen_dp)                                               &
+   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, dry_cutoff_l, bd_factor)
    do kk = 1, nboun_valid_f
 
       iface = ref%face_pack_list(kk)
@@ -1562,6 +1648,18 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
             end if
 
          end do ! k
+
+         ! Internal-wave LLF penalty (bcl_diss_fac)
+         if (bd_factor > 0.0) then
+            diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, dp_lr, bd_factor, dry_cutoff_l, gravity)
+            !$acc loop seq
+            do k = 1, nlayers_f
+               pen_dp = diss*(dp_lr(1,k) - dp_lr(2,k))
+               dp_flux(1,iquad,k) = dp_flux(1,iquad,k) + nxl*pen_dp
+               dp_flux(2,iquad,k) = dp_flux(2,iquad,k) + nyl*pen_dp
+               dp_flux(3,iquad,k) = dp_flux(3,iquad,k) + nzl*pen_dp
+            end do
+         end if
 
          dp_deficit(1) = btp%btp_mass_flux_face_ave(1,iquad,iface) - sum(dp_flux(1,iquad,:))
          dp_deficit(2) = btp%btp_mass_flux_face_ave(2,iquad,iface) - sum(dp_flux(2,iquad,:))
