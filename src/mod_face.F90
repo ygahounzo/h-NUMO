@@ -47,6 +47,7 @@ contains
     subroutine mod_face_create(G, inp, b, mf)
 
         use mpi
+        use mod_mpi_utilities, only: irank, irank0
 
         implicit none
 
@@ -56,7 +57,9 @@ contains
         type(face_CS), intent(inout) :: mf
 
 
-        integer :: AllocateStatus, ierr  ,j , iface
+        integer :: AllocateStatus, ierr  ,j , iface, nflip, nflip_all
+        logical :: lflip_mesh
+        logical, external :: face_is_flipped
 
         if(allocated(mf%normal_vector)) deallocate(mf%normal_vector,mf%jac_face,mf%imapl,mf%imapr, mf%penalty)
     
@@ -71,12 +74,23 @@ contains
 
         !Create Normals
         call create_normals(mf%normal_vector,mf%jac_face,G%face,G%nface, b, G)
+        ! Unstructured quad meshes: count faces whose two sides run in opposite
+        ! directions (none on structured meshes, which are then unchanged)
+        nflip = 0
+        do iface = 1, G%nface
+            if (face_is_flipped(G%face(5,iface), G%face(6,iface), G%face(7,iface), G%face(8,iface), &
+                                G%face_type(iface), b, G)) nflip = nflip + 1
+        end do
+        call MPI_Allreduce(nflip, nflip_all, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
+        lflip_mesh = (nflip_all > 0)
+        if (lflip_mesh .and. irank == irank0) print '(a,i8)', ' mod_face: flipped local faces (unstructured mesh): ', nflip_all
+
         !Create IMAP-DG for the sphere / non-conforming grid
-        call create_imaplr(mf%imapl,mf%imapr,mf%normal_vector,mf%jac_face,G%face,G%nface, b, G)
+        call create_imaplr(mf%imapl,mf%imapr,mf%normal_vector,mf%jac_face,G%face,G%nface, b, G, lflip_mesh)
 
         if(inp%is_mlswe) then
             call create_normals_quad(mf%normal_vector_q,mf%jac_faceq,G%face,G%nface, b, G)
-            call create_imaplr_quad(mf%imapl_q,mf%imapr_q,mf%normal_vector_q,mf%jac_faceq,G%face,G%nface, b, G)
+            call create_imaplr_quad(mf%imapl_q,mf%imapr_q,mf%normal_vector_q,mf%jac_faceq,G%face,G%nface, b, G, lflip_mesh)
         endif
 
     end subroutine mod_face_create

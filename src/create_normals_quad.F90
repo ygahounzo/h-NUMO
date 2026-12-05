@@ -252,7 +252,7 @@ end subroutine create_normals_quad
 !       Boise State University
 !       Date: March 27, 2023
 !----------------------------------------------------------------------!
-subroutine create_imaplr_quad(imapl_q,imapr_q,nv_q,jac_faceq,face,nface,b,G)
+subroutine create_imaplr_quad(imapl_q,imapr_q,nv_q,jac_faceq,face,nface,b,G,lflip_mesh)
 
     use mod_basis
     use mod_grid
@@ -261,6 +261,7 @@ subroutine create_imaplr_quad(imapl_q,imapr_q,nv_q,jac_faceq,face,nface,b,G)
 
     type(basis), intent(in) :: b
     type(grid), intent(in) :: G
+    logical, intent(in) :: lflip_mesh  ! mesh has flipped faces (unstructured)
   
     integer nface, nq_i, nq_j, nq_ij, plane_ij
     integer face(b%FACE_LEN,nface), imapl_q(3,b%nq,b%nq,nface), imapr_q(3,b%nq,b%nq,nface)
@@ -271,6 +272,7 @@ subroutine create_imaplr_quad(imapl_q,imapr_q,nv_q,jac_faceq,face,nface,b,G)
     real x, y, z
 
     integer ik,jk,kk
+    logical, external :: face_is_flipped, face_mpi_reversed
 
     do iface = 1,nface
         ilocl=face(5,iface)
@@ -367,6 +369,21 @@ subroutine create_imaplr_quad(imapl_q,imapr_q,nv_q,jac_faceq,face,nface,b,G)
             orderl(l)=l
             orderr(l)=l
         end do
+        ! unstructured meshes: the right element may run along the edge the other way
+        if (face_is_flipped(ilocl, ilocr, iel, ier, G%face_type(iface), b, G)) then
+            do l=1,nq_ij
+                orderr(l)=nq_ij+1-l
+            end do
+        end if
+        ! ... and on MPI faces both ranks must use the same direction
+        if (lflip_mesh) then
+            if (face_mpi_reversed(ilocl, iel, ier, G%face_type(iface), b, G)) then
+                do l=1,nq_ij
+                    orderl(l)=nq_ij+1-l
+                    orderr(l)=nq_ij+1-l
+                end do
+            end if
+        end if
 
         !store imapl_q,imapr_q
         ii = 0

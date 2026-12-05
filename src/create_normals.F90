@@ -245,7 +245,7 @@ end subroutine create_normals
 !>@date 11 October 2010
 !>@date 28 May 2015, Daniel S. Abdi
 !----------------------------------------------------------------------!
-subroutine create_imaplr(imapl,imapr,nv,jac_face,face,nface, b, G)
+subroutine create_imaplr(imapl,imapr,nv,jac_face,face,nface, b, G, lflip_mesh)
 
     use mod_basis
     use mod_grid
@@ -254,6 +254,7 @@ subroutine create_imaplr(imapl,imapr,nv,jac_face,face,nface, b, G)
 
     type(basis), intent(in) :: b
     type(grid), intent(in) :: G
+    logical, intent(in) :: lflip_mesh  ! mesh has flipped faces (unstructured)
   
     integer nface, ngl_i, ngl_j, ngl_ij, plane_ij
     integer face(b%FACE_LEN,nface), imapl(3,b%ngl,b%ngl,nface), imapr(3,b%ngl,b%ngl,nface)
@@ -265,6 +266,7 @@ subroutine create_imaplr(imapl,imapr,nv,jac_face,face,nface, b, G)
     real x, y, z
 
     integer ik,jk,kk
+    logical, external :: face_is_flipped, face_mpi_reversed
 
     do iface = 1,nface
         ilocl=face(5,iface)
@@ -383,6 +385,21 @@ subroutine create_imaplr(imapl,imapr,nv,jac_face,face,nface, b, G)
             orderl(l)=l
             orderr(l)=l
         end do
+        ! unstructured meshes: the right element may run along the edge the other way
+        if (face_is_flipped(ilocl, ilocr, iel, ier, G%face_type(iface), b, G)) then
+            do l=1,ngl_ij
+                orderr(l)=ngl_ij+1-l
+            end do
+        end if
+        ! ... and on MPI faces both ranks must use the same direction
+        if (lflip_mesh) then
+            if (face_mpi_reversed(ilocl, iel, ier, G%face_type(iface), b, G)) then
+                do l=1,ngl_ij
+                    orderl(l)=ngl_ij+1-l
+                    orderr(l)=ngl_ij+1-l
+                end do
+            end if
+        end if
 
         !store imapl,imapr
         ii = 0
@@ -414,3 +431,97 @@ subroutine create_imaplr(imapl,imapr,nv,jac_face,face,nface, b, G)
     end do !iface
 
 end subroutine create_imaplr
+
+!----------------------------------------------------------------------!
+!>@brief True when the right element of a local face runs along the
+!> shared edge in the opposite direction to the left element (possible
+!> on unstructured quad meshes; never on structured ones). Compares the
+!> coordinates of the first face node of each side with the left side's
+!> first and last nodes. Faces with a boundary or MPI neighbour: .false.
+!----------------------------------------------------------------------!
+logical function face_is_flipped(ilocl, ilocr, iel, ier, face_type, b, G)
+
+    use mod_basis
+    use mod_grid
+
+    implicit none
+
+    type(basis), intent(in) :: b
+    type(grid), intent(in) :: G
+    integer, intent(in) :: ilocl, ilocr, iel, ier, face_type
+
+    integer :: il1, jl1, iln, jln, ir1, jr1, irn, jrn, ipl1, ipln, ipr1
+
+    face_is_flipped = .false.
+    if (iel <= 0 .or. ier <= 0 .or. face_type == 21) return
+
+    call face_end_nodes(ilocl, il1, jl1, iln, jln)
+    call face_end_nodes(ilocr, ir1, jr1, irn, jrn)
+    ipl1 = G%intma(il1, jl1, 1, iel)
+    ipln = G%intma(iln, jln, 1, iel)
+    ipr1 = G%intma(ir1, jr1, 1, ier)
+    face_is_flipped = sum((G%coord(:,ipr1) - G%coord(:,ipln))**2) < &
+                      sum((G%coord(:,ipr1) - G%coord(:,ipl1))**2)
+
+contains
+
+    subroutine face_end_nodes(iloc, i1, j1, in, jn)
+        integer, intent(in)  :: iloc
+        integer, intent(out) :: i1, j1, in, jn
+        select case (iloc)
+            case(3)                       ! eta = -1: i runs
+                i1 = 1; j1 = 1; in = b%nglx; jn = 1
+            case(4)                       ! eta = +1
+                i1 = 1; j1 = b%ngly; in = b%nglx; jn = b%ngly
+            case(5)                       ! ksi = -1: j runs
+                i1 = 1; j1 = 1; in = 1; jn = b%ngly
+            case(6)                       ! ksi = +1
+                i1 = b%nglx; j1 = 1; in = b%nglx; jn = b%ngly
+            case default
+                i1 = 1; j1 = 1; in = 1; jn = 1
+        end select
+    end subroutine face_end_nodes
+
+end function face_is_flipped
+
+!----------------------------------------------------------------------!
+!>@brief MPI faces on meshes with flipped faces: true when the local
+!> element's natural face direction is against a fixed global direction
+!> (d.w < 0, d = last - first face node, w = (1, sqrt2, sqrt3)). Both
+!> ranks then pack and read the shared face in the same order.
+!----------------------------------------------------------------------!
+logical function face_mpi_reversed(ilocl, iel, ier, face_type, b, G)
+
+    use mod_basis
+    use mod_grid
+
+    implicit none
+
+    type(basis), intent(in) :: b
+    type(grid), intent(in) :: G
+    integer, intent(in) :: ilocl, iel, ier, face_type
+
+    integer :: i1, j1, in, jn
+    real :: d(3), s
+
+    face_mpi_reversed = .false.
+    if (face_type /= 2 .or. ier /= 0 .or. iel <= 0) return
+
+    select case (ilocl)
+        case(3)
+            i1 = 1; j1 = 1; in = b%nglx; jn = 1
+        case(4)
+            i1 = 1; j1 = b%ngly; in = b%nglx; jn = b%ngly
+        case(5)
+            i1 = 1; j1 = 1; in = 1; jn = b%ngly
+        case(6)
+            i1 = b%nglx; j1 = 1; in = b%nglx; jn = b%ngly
+        case default
+            return
+    end select
+    d = G%coord(:, G%intma(in, jn, 1, iel)) - G%coord(:, G%intma(i1, j1, 1, iel))
+    s = d(1) + sqrt(2.0)*d(2) + sqrt(3.0)*d(3)
+    if (abs(s) < 1.0e-6*sqrt(sum(d**2))) print *, 'WARNING face_mpi_reversed: face nearly normal to w'
+    face_mpi_reversed = (s < 0.0)
+
+end function face_mpi_reversed
