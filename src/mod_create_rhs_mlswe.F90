@@ -148,6 +148,11 @@ contains
     !   dp_k du_k/dt = c_{k-1/2} (u_{k-1} - u_k) - c_{k+1/2} (u_k - u_{k+1}),
     !   c_{k+1/2} = g rho Kv / dz_{k+1/2}, dz the harmonic mean of the layer thicknesses.
     ! The column sum, i.e. the barotropic momentum, is unchanged.
+    ! kv_bbl_mlswe > 0: MOM6 bottom boundary layer (find_coupling_coef, BOTTOMDRAGLAW). At an interface
+    ! z above the bottom, Kv -> Kv + (kv_bbl - Kv) botfn, botfn = 1/(1 + 0.09 (z/hbbl)^6), and dz is
+    ! the arithmetic mean, blended toward hbbl when larger. Thin bottom layers then move with the
+    ! layer above (coupling ~ kv_bbl/hbbl), while the interior keeps Kv. MOM6: kv_bbl = Cd U_bg h_bbl,
+    ! at least Kv.
     subroutine bcl_apply_implicit_vertical_viscosity(G, inp, b, mf, init, tsp, mt, bcl, q_df, qb_df)
 
         use mod_layer_terms,   only: layer_mom_boundary_df, extract_velocity
@@ -170,19 +175,27 @@ contains
         real, dimension(inp%nlayers)                 :: dp, cif, lo, di, up
         real, dimension(inp%nvar_bcl-1, inp%nlayers) :: r
         real    :: hk, hk1, rho, mult, dt_kv_g
+        real    :: dt_g, kv_l, kv_bbl_l, hbbl_l, zab, z2, botfn, kv_tot, dhc, h_shear
+        logical :: lbbl_l
         integer :: I, k, ivar, nc_l, nlayers_l, npoin_l
         real, parameter :: h_neglect = 1.0e-6 ! [m] keeps dz > 0 for empty layers
 
-        if (inp%ad_mlswe <= 0.0) return
+        if (inp%ad_mlswe <= 0.0 .and. inp%kv_bbl_mlswe <= 0.0) return
 
         nc_l      = inp%nvar_bcl - 1
         nlayers_l = inp%nlayers
         npoin_l   = G%npoin
         dt_kv_g   = inp%dt * inp%ad_mlswe * gravity
+        lbbl_l    = inp%kv_bbl_mlswe > 0.0
+        dt_g      = inp%dt * gravity
+        kv_l      = max(inp%ad_mlswe, 0.0)
+        kv_bbl_l  = max(inp%kv_bbl_mlswe, kv_l)   ! MOM6: kv_bbl >= Kv_BBL_min (default KV)
+        hbbl_l    = inp%hbbl_mlswe
 
         !$acc parallel loop default(present) gang vector present(q_df, init%alpha_mlswe) &
-        !$acc   private(dp, cif, lo, di, up, r, hk, hk1, rho, mult, k, ivar)             &
-        !$acc   firstprivate(nc_l, nlayers_l, npoin_l, dt_kv_g)
+        !$acc   private(dp, cif, lo, di, up, r, hk, hk1, rho, mult, k, ivar,              &
+        !$acc           zab, z2, botfn, kv_tot, dhc, h_shear)                              &
+        !$acc   firstprivate(nc_l, nlayers_l, npoin_l, dt_kv_g, lbbl_l, dt_g, kv_l, kv_bbl_l, hbbl_l)
         do I = 1, npoin_l
 
             !$acc loop seq
@@ -195,13 +208,32 @@ contains
             end do
 
             ! dt c_{k+1/2} below layer k
-            !$acc loop seq
-            do k = 1, nlayers_l-1
-                hk  = init%alpha_mlswe(k)   * dp(k)   / gravity
-                hk1 = init%alpha_mlswe(k+1) * dp(k+1) / gravity
-                rho = 2.0 / (init%alpha_mlswe(k) + init%alpha_mlswe(k+1))
-                cif(k) = dt_kv_g * rho / (2.0*hk*hk1/max(hk + hk1, h_neglect) + h_neglect)
-            end do
+            if (lbbl_l) then
+                ! MOM6 bottom boundary layer, from the bottom up (zab: interface height above the bottom)
+                zab = 0.0
+                !$acc loop seq
+                do k = nlayers_l-1, 1, -1
+                    hk  = init%alpha_mlswe(k)   * dp(k)   / gravity
+                    hk1 = init%alpha_mlswe(k+1) * dp(k+1) / gravity
+                    rho = 2.0 / (init%alpha_mlswe(k) + init%alpha_mlswe(k+1))
+                    zab = zab + max(hk1, 0.0)
+                    z2  = zab / hbbl_l
+                    botfn  = 1.0 / (1.0 + 0.09*z2*z2*z2*z2*z2*z2)
+                    kv_tot = kv_l + (kv_bbl_l - kv_l)*botfn
+                    dhc    = 0.5*(hk + hk1)
+                    h_shear = dhc
+                    if (dhc > hbbl_l) h_shear = (1.0 - botfn)*dhc + botfn*hbbl_l
+                    cif(k) = dt_g * kv_tot * rho / (max(h_shear, 0.0) + h_neglect)
+                end do
+            else
+                !$acc loop seq
+                do k = 1, nlayers_l-1
+                    hk  = init%alpha_mlswe(k)   * dp(k)   / gravity
+                    hk1 = init%alpha_mlswe(k+1) * dp(k+1) / gravity
+                    rho = 2.0 / (init%alpha_mlswe(k) + init%alpha_mlswe(k+1))
+                    cif(k) = dt_kv_g * rho / (2.0*hk*hk1/max(hk + hk1, h_neglect) + h_neglect)
+                end do
+            end if
 
             !$acc loop seq
             do k = 1, nlayers_l

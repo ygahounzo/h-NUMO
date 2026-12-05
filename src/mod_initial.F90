@@ -179,8 +179,9 @@ module mod_initial
                 call compute_gradient_df(G, inp, b, mt, init%grad_zbot_df, init%zbot_df)
             end if
 
-            ! Collocated BTP: keep dt_btp at most 98% of its estimated stability limit
-            if (inp%btp_collocation) call btp_colloc_dt_limit(inp, b, G, init)
+            ! Barotropic step from the gravity-wave limit: dt_btp < 0 is a fraction of it (as MOM6 DTBT < 0);
+            ! the collocated BTP also keeps a given dt_btp at most 98% of it
+            call btp_dt_limit(inp, b, G, init)
 
             init%N_btp = ceiling(inp%dt/inp%dt_btp)
             inp%dt_btp = inp%dt/real(init%N_btp)
@@ -207,14 +208,18 @@ module mod_initial
 
     end subroutine mod_initial_create
 
-    subroutine btp_colloc_dt_limit(inp, b, G, init)
+    subroutine btp_dt_limit(inp, b, G, init)
 
-        ! Stability limit of the collocated barotropic solver (SSPRK(5,3), GLL nodes):
+        ! Gravity-wave stability limit of the barotropic solver (SSPRK(5,3), GLL nodes):
         ! nodal Courant number 1, dt_lim = min over elements of
         !     (smallest GLL node spacing) / max sqrt(alpha_L * p_b),
-        ! with sqrt(alpha_L p_b) the barotropic gravity-wave speed (as in the Rusanov flux).
-        ! Calibrated on the Cartesian bump (N = 4): estimate 1.74 s, measured limit 1.76 s.
-        ! dt_btp is reduced to 98% of dt_lim if larger; a smaller dt_btp is kept.
+        ! with sqrt(alpha_L p_b) = sqrt(g H) the barotropic gravity-wave speed (as in the Rusanov flux)
+        ! and the node spacing taken on the shortest of the four element edges.
+        ! Calibrated (N = 4): collocated, Cartesian bump: estimate 1.74 s, measured limit 1.76 s;
+        ! standard (quadrature), double_gyre_sph fitted mesh: estimate 85 s, 75 s stable, 150 s unstable.
+        ! dt_btp < 0:  dt_btp = -dt_btp * dt_lim (fraction of the limit, -1 <= dt_btp < 0).
+        ! dt_btp > 0:  kept; with btp_collocation reduced to 98% of dt_lim if larger.
+        ! The caller rounds dt_btp down to dt / N_btp.
 
         use mod_mpi_utilities, only: irank, irank0, MPI_PRECISION
         use mpi
@@ -226,8 +231,11 @@ module mod_initial
         type(grid),    intent(in)    :: G
         type(initial), intent(in)    :: init
 
-        integer :: ie, i, m, n, I00, IN0, I0N, ierr
+        integer :: ie, i, m, n, I00, IN0, I0N, INN, ierr
         real    :: gap_x, gap_y, dx_len, dy_len, ds, c, dt_e, dt_loc, dt_lim
+
+        if (inp%dt_btp == 0.0 .or. inp%dt_btp < -1.0) &
+            error stop "dt_btp must be > 0 (seconds) or in [-1, 0) (fraction of the gravity-wave limit)"
 
         ! Smallest GLL node gap as a fraction of the element edge
         gap_x = 1.0
@@ -242,12 +250,15 @@ module mod_initial
         dt_loc = huge(1.0)
         do ie = 1, G%nelem
 
-            ! Element edge lengths from the corner nodes
+            ! Shortest element edge in each direction, from the corner nodes
             I00 = G%intma(1, 1, 1, ie)
             IN0 = G%intma(b%nglx, 1, 1, ie)
             I0N = G%intma(1, b%ngly, 1, ie)
-            dx_len = sqrt(sum((G%coord(:,IN0) - G%coord(:,I00))**2))
-            dy_len = sqrt(sum((G%coord(:,I0N) - G%coord(:,I00))**2))
+            INN = G%intma(b%nglx, b%ngly, 1, ie)
+            dx_len = min(sqrt(sum((G%coord(:,IN0) - G%coord(:,I00))**2)), &
+                         sqrt(sum((G%coord(:,INN) - G%coord(:,I0N))**2)))
+            dy_len = min(sqrt(sum((G%coord(:,I0N) - G%coord(:,I00))**2)), &
+                         sqrt(sum((G%coord(:,INN) - G%coord(:,IN0))**2)))
             ds     = min(gap_x * dx_len, gap_y * dy_len)
 
             ! Largest barotropic gravity-wave speed in the element
@@ -268,17 +279,26 @@ module mod_initial
         call mpi_allreduce(dt_loc, dt_lim, 1, MPI_PRECISION, MPI_MIN, MPI_COMM_WORLD, ierr)
 
         if (irank == irank0) then
-            print '(a,es11.4,a,es11.4,a)', ' btp_collocation: estimated dt_btp limit ', dt_lim, &
-                                           ' s (98%: ', 0.98*dt_lim, ' s)'
+            print '(a,es11.4,a)', ' btp: estimated dt_btp limit (gravity waves) ', dt_lim, ' s'
         end if
 
-        if (inp%dt_btp > 0.98 * dt_lim) then
+        if (inp%dt_btp < 0.0) then
+            if (irank == irank0) print '(a,f6.3,a,es11.4,a)', ' btp: dt_btp = ', -inp%dt_btp, &
+                                                              ' x limit = ', -inp%dt_btp*dt_lim, ' s (before rounding to dt/N)'
+            inp%dt_btp = -inp%dt_btp * dt_lim
+        elseif (inp%btp_collocation .and. inp%dt_btp > 0.98 * dt_lim) then
             if (irank == irank0) print '(a,es11.4,a,es11.4,a)', ' btp_collocation: dt_btp reduced from ', &
                                                                 inp%dt_btp, ' to ', 0.98*dt_lim, ' s'
             inp%dt_btp = 0.98 * dt_lim
         end if
 
-    end subroutine btp_colloc_dt_limit
+        if (irank == irank0) then
+            n = ceiling(inp%dt/inp%dt_btp)
+            print '(a,i0,a,es11.4,a,f6.3,a)', ' btp: N_btp = ', n, ', dt_btp = ', inp%dt/real(n), &
+                                              ' s (', inp%dt/real(n)/dt_lim, ' x limit)'
+        end if
+
+    end subroutine btp_dt_limit
 
     !----------------------------------------------------------------------!
     !>@brief This subroutine constructs the KVECTOR on the sphere

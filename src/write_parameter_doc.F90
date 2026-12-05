@@ -66,7 +66,7 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,es14.6,t55,a)') 'TIME_FINAL = ',      inp%time_final,     '! [s] simulation end time'
    write(fu,'(a,es14.6,t55,a)') 'TIME_SCALE = ',      inp%time_scale,     '! [s] time scale for diagnostic output'
    write(fu,'(a,es14.6,t55,a)') 'DT = ',              inp%dt,             '! [s] baroclinic time step'
-   write(fu,'(a,es14.6,t55,a)') 'DT_BTP = ',          inp%dt_btp,         '! [s] barotropic time step'
+   write(fu,'(a,es14.6,t55,a)') 'DT_BTP = ',          inp%dt_btp,         '! [s] barotropic time step, input value (<0: fraction of the gravity-wave limit, see run log)'
    write(fu,'(a,a,t55,a)')      'TI_METHOD_BTP = "',  trim(inp%ti_method_btp)//'"',  '! barotropic time integration method'
    write(fu,'(a,a,t55,a)')      'BCL_TIME_METHOD = "',trim(inp%bcl_time_method)//'"', '! baroclinic time integration method'
    write(fu,'(a,l1,t55,a)')     'LRADIAL_SPHERE_NORMAL = ', inp%lradial_sphere_normal, '! sphere: metric/normal zeta = exact radial direction'
@@ -90,6 +90,8 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
       write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_TAU0 = ', inp%double_gyre_tau0, '! double_gyre_sph wind amplitude (Pa)'
    write(fu,'(a,i0,t55,a)')     'BOTFR = ',           inp%botfr,          '! bottom friction (0 none, 1 cd*h_bot*u, 2 quadratic, 3 linear cd*u)'
    write(fu,'(a,l1,t55,a)')     'LBOT_SIGN_FIX = ',   inp%lbot_sign_fix,  '! layer bottom-stress split with the drag sign'
+   write(fu,'(a,es14.6,t55,a)') 'KV_BBL_MLSWE = ',    inp%kv_bbl_mlswe,   '! [m2 s-1] bottom-boundary-layer viscosity (MOM6 style; 0 off)'
+   write(fu,'(a,es14.6,t55,a)') 'HBBL_MLSWE = ',      inp%hbbl_mlswe,     '! [m] bottom-boundary-layer thickness'
    write(fu,'(a)')
 
    ! -----------------------------------------------------------------------

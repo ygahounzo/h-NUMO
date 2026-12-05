@@ -62,6 +62,8 @@ module mod_input
       integer       :: method_visc
       integer       :: botfr
       logical       :: lbot_sign_fix  ! layer bottom-stress split with the drag sign (default off: old sign)
+      real(kind=r8) :: kv_bbl_mlswe   ! bottom-boundary-layer viscosity (m2/s), MOM6 style; 0: off
+      real(kind=r8) :: hbbl_mlswe     ! bottom-boundary-layer thickness (m) for kv_bbl_mlswe
       integer       :: adjust_H_vertical_sum
       integer       :: adjust_bcl_mom_flux
       real(kind=r8) :: visc_mlswe
@@ -279,6 +281,8 @@ module mod_input
       integer :: method_visc = 0
       integer :: botfr = 0
       logical :: lbot_sign_fix = .false.
+      real(kind=r8) :: kv_bbl_mlswe = 0.0
+      real(kind=r8) :: hbbl_mlswe = 10.0
       integer :: adjust_H_vertical_sum = 2
       integer :: adjust_bcl_mom_flux = 1
       real(kind=r8) :: visc_mlswe = 0.0
@@ -476,7 +480,7 @@ module mod_input
          limit_threshold, &
          imass, &
          ad_mlswe, cd_mlswe, dp_tau_bot, dp_tau_wind, dt_btp,method_visc,&
-         visc_mlswe, max_shear_dz, adjust_H_vertical_sum, botfr, lbot_sign_fix, &
+         visc_mlswe, max_shear_dz, adjust_H_vertical_sum, botfr, lbot_sign_fix, kv_bbl_mlswe, hbbl_mlswe, &
          dg_integ_exact, dump_data, lcheck_conserved, ienergy_runtime, adjust_bcl_mom_flux, &
          f0, beta, dry_cutoff, bcl_diss_fac, c_APE, h_cutoff1, h_cutoff2, &
          bcl_time_method, rk_bcl_FS, rho_layers, double_gyre_tau0, &
@@ -662,6 +666,8 @@ module mod_input
       inp%method_visc                    = method_visc
       inp%botfr                          = botfr
       inp%lbot_sign_fix                  = lbot_sign_fix
+      inp%kv_bbl_mlswe                   = kv_bbl_mlswe
+      inp%hbbl_mlswe                     = hbbl_mlswe
       inp%adjust_H_vertical_sum          = adjust_H_vertical_sum
       inp%adjust_bcl_mom_flux            = adjust_bcl_mom_flux
       inp%visc_mlswe                     = visc_mlswe
