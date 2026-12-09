@@ -463,6 +463,8 @@ contains
       real :: weight(inp%nlayers)
       real :: bar(3)
       logical :: use_pbprime_scaling
+      logical :: bot_still, skip_bot     ! lbot_thin_still: bottom layer at rest below h_cutoff1
+      real    :: dp_thin_bot
 
       ! Dry elements
       call find_dry_elements(G, inp, b, tsp, q_df, init%alpha_mlswe, bcl%dry_flg)
@@ -474,6 +476,11 @@ contains
       nc        = inp%nvar_bcl - 1
       ! Blending band: h_cutoff1/2 if set, else scaled by the element's reference depth
       use_pbprime_scaling = (inp%h_cutoff1 < 1.0e-2)
+
+      ! lbot_thin_still: thin bottom layer blends toward rest (not the layer above) and skips the
+      ! barotropic correction below h_cutoff1, as a vanished layer held by bottom drag
+      bot_still   = inp%lbot_thin_still
+      dp_thin_bot = (gravity / init%alpha_mlswe(inp%nlayers)) * inp%h_cutoff1
 
       ! Barotropic threshold: sum of the layer floors
       btp_threshold = 0.0
@@ -560,6 +567,7 @@ contains
               weight(k) = max(min(weight(k), 1.0), 0.0)
               uv_df(:,I,k) = weight(k) * q_df(2:nc+1,I,k) / (q_df(1,I,k) + eps) &
                             + (1.0 - weight(k)) * vel_ave(1:nc,k)
+              if (bot_still .and. k == nlayers_l) uv_df(:,I,k) = weight(k) * q_df(2:nc+1,I,k) / (q_df(1,I,k) + eps)
             end do
           end do
         end do
@@ -576,7 +584,16 @@ contains
               if (bcl%dry_flg(e, k) == 2) cycle
               bar(1:nc) = bar(1:nc) + uv_df(:,I,k) * q_df(1,I,k)
             end do
-            if (qb_df(1,I) > btp_threshold) then
+            skip_bot = .false.
+            if (bot_still) skip_bot = (bcl%dry_flg(e, nlayers_l) /= 2 .and. q_df(1,I,nlayers_l) < dp_thin_bot)
+            if (qb_df(1,I) > btp_threshold .and. skip_bot) then
+              ! Thin bottom layer kept at rest: the other layers take the whole correction
+              bar(1:nc) = (bar(1:nc) - qb_df(3:2+nc,I)) / max(qb_df(1,I) - q_df(1,I,nlayers_l), eps)
+              do k = 1, nlayers_l - 1
+                if (bcl%dry_flg(e, k) == 2) cycle
+                uv_df(:,I,k) = uv_df(:,I,k) - bar(1:nc)
+              end do
+            else if (qb_df(1,I) > btp_threshold) then
               bar(1:nc) = bar(1:nc) / qb_df(1,I)
               do k = 1, nlayers_l
                 if (bcl%dry_flg(e, k) == 2) cycle

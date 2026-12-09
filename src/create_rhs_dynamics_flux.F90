@@ -725,6 +725,7 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
    nboun_valid_f = ref%nboun_valid
    bd_factor     = inp%bcl_diss_fac
    bd_dry        = inp%dry_cutoff
+   if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
 
    !$acc data present(ref%face_pack_list, G%face, G%intma,                        &
    !$acc              mf%imapl, mf%normal_vector_q, mf%jac_faceq,                 &
@@ -1011,6 +1012,8 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    real :: bd_factor, bd_dry                    ! bcl_diss_fac, dry floor (m)
    real :: diss, pen_dp, pen_u, pen_v, pen_w    ! penalty coefficient and per-variable penalties
    logical :: is_dry_l, is_dry_r
+   logical :: one_sided_corr, recv_thin   ! lbot_one_sided_corr (CPU only)
+   real    :: fn_bot, sum_up, dp_thin_bot, pen_bot, corr_bot
 
    ngl_f         = b%ngl
    nq_f          = b%nq
@@ -1019,6 +1022,9 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    nboun_valid_f = ref%nboun_valid
    bd_factor     = inp%bcl_diss_fac
    bd_dry        = inp%dry_cutoff
+   if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
+   one_sided_corr = inp%lbot_one_sided_corr
+   dp_thin_bot   = (gravity / init%alpha_mlswe(nlayers_f)) * inp%h_cutoff1
 
    !$acc data present(ref%face_pack_list, G%face, G%intma,                        &
    !$acc              mf%imapl, mf%normal_vector_q, mf%jac_faceq,                 &
@@ -1043,8 +1049,10 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    !$acc           H_r_plus, H_r_minus, p_intersect_bot, p_intersect_top,          &
    !$acc           H_corr1, p_inc1, flux, flux_x, flux_y, flux_z,                  &
    !$acc           bd_dp, diss, pen_dp, pen_u, pen_v, pen_w,                       &
+   !$acc           fn_bot, sum_up, recv_thin, pen_bot, corr_bot,                   &
    !$acc           kk, iquad, k, ktemp, n, ivar, iface, el, il, jl, kl, I)        &
-   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, bd_factor, bd_dry)
+   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, bd_factor, bd_dry, &
+   !$acc                one_sided_corr, dp_thin_bot)
    do kk = 1, nboun_valid_f
 
       iface = ref%face_pack_list(kk)
@@ -1128,6 +1136,8 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
             end if
          end do  ! k
 
+         pen_bot = 0.0
+
          ! Internal-wave LLF penalty (bcl_diss_fac)
          if (bd_factor > 0.0) then
             !$acc loop seq
@@ -1139,6 +1149,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
             !$acc loop seq
             do k = 1, nlayers_f
                pen_dp = diss*(dp_lr_l(k) - dp_lr_r(k))
+               if (k == nlayers_f) pen_bot = pen_dp
                pen_u  = diss*(udpl(k) - udpr(k))
                pen_v  = diss*(vdpl(k) - vdpr(k))
                pen_w  = diss*(wdpl(k) - wdpr(k))
@@ -1178,6 +1189,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
             dp_flux(1,k) = dp_flux(1,k) + weight * dp_deficit(1)
             dp_flux(2,k) = dp_flux(2,k) + weight * dp_deficit(2)
             dp_flux(3,k) = dp_flux(3,k) + weight * dp_deficit(3)
+            if (k == nlayers_f) corr_bot = weight*(nxl*dp_deficit(1) + nyl*dp_deficit(2) + nzl*dp_deficit(3))
 
             weight = dp_lr_l(k) / (sum(abs(dp_lr_l(:))+eps1))
             if ((uu_dp_flux_deficit(1)*nxl + uu_dp_flux_deficit(2)*nyl + uu_dp_flux_deficit(3)*nzl) < 0.0) &
@@ -1200,6 +1212,39 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
             wdp_flux(2,k) = wdp_flux(2,k) + weight * ww_dp_flux_deficit(2)
             wdp_flux(3,k) = wdp_flux(3,k) + weight * ww_dp_flux_deficit(3)
          end do
+
+         ! lbot_one_sided_corr: the btp correction share and penalty of the bottom-layer mass flux
+         ! into a thin side go to the layers above (upwind dp weights); the column flux is unchanged.
+         ! Rank faces: a side is thin if its bottom layer is below h_cutoff1 at every face node.
+         if (one_sided_corr) then
+            fn_bot = pen_bot + corr_bot
+            recv_thin = .false.
+            if (fn_bot > 0.0) recv_thin = (maxval(q_recv_bcl(nvarb_f*(nlayers_f-1)+1, 1:ngl_f, kk)) < dp_thin_bot)
+            if (fn_bot < 0.0) recv_thin = (maxval(q_send_bcl(nvarb_f*(nlayers_f-1)+1, 1:ngl_f, kk)) < dp_thin_bot)
+            if (recv_thin) then
+               sum_up = eps1
+               do k = 1, nlayers_f-1
+                  if (fn_bot > 0.0) then
+                     sum_up = sum_up + abs(dp_lr_l(k))
+                  else
+                     sum_up = sum_up + abs(dp_lr_r(k))
+                  end if
+               end do
+               do k = 1, nlayers_f-1
+                  if (fn_bot > 0.0) then
+                     weight = abs(dp_lr_l(k)) / sum_up
+                  else
+                     weight = abs(dp_lr_r(k)) / sum_up
+                  end if
+                  dp_flux(1,k) = dp_flux(1,k) + weight*fn_bot*nxl
+                  dp_flux(2,k) = dp_flux(2,k) + weight*fn_bot*nyl
+                  dp_flux(3,k) = dp_flux(3,k) + weight*fn_bot*nzl
+               end do
+               dp_flux(1,nlayers_f) = dp_flux(1,nlayers_f) - fn_bot*nxl
+               dp_flux(2,nlayers_f) = dp_flux(2,nlayers_f) - fn_bot*nyl
+               dp_flux(3,nlayers_f) = dp_flux(3,nlayers_f) - fn_bot*nzl
+            end if
+         end if
 
          z_face = 0.0;  p_face = 0.0
          z_edge_plus = 0.0;  z_edge_minus = 0.0
@@ -1357,6 +1402,7 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
    nboun_valid_f = ref%nboun_valid
    bd_factor     = inp%bcl_diss_fac
    bd_dry        = inp%dry_cutoff
+   if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
 
    ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
@@ -1541,7 +1587,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    real :: g_over_alpha(inp%nlayers)
    logical :: is_dry_l, is_dry_r
    integer :: ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f
-   real    :: dry_cutoff_l
+   real    :: dry_cutoff_l, bd_dry
    real    :: bd_factor, diss, pen_dp           ! bcl_diss_fac, penalty coefficient, penalty
 
    ngl_f         = b%ngl
@@ -1551,6 +1597,8 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    nboun_valid_f = ref%nboun_valid
    dry_cutoff_l  = inp%dry_cutoff
    bd_factor     = inp%bcl_diss_fac
+   bd_dry        = inp%dry_cutoff
+   if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
 
    ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
@@ -1564,7 +1612,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    !$acc           wq, nxl, nyl, nzl, hi, dpl, dpr, uu, vv, ww, un,            &
    !$acc           ul, ur, vl, vr, wl, wr, flux, weight, is_dry_l, is_dry_r,   &
    !$acc           diss, pen_dp)                                               &
-   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, dry_cutoff_l, bd_factor)
+   !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nvarb_f, nboun_valid_f, dry_cutoff_l, bd_factor, bd_dry)
    do kk = 1, nboun_valid_f
 
       iface = ref%face_pack_list(kk)
@@ -1651,7 +1699,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
 
          ! Internal-wave LLF penalty (bcl_diss_fac)
          if (bd_factor > 0.0) then
-            diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, dp_lr, bd_factor, dry_cutoff_l, gravity)
+            diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, dp_lr, bd_factor, bd_dry, gravity)
             !$acc loop seq
             do k = 1, nlayers_f
                pen_dp = diss*(dp_lr(1,k) - dp_lr(2,k))

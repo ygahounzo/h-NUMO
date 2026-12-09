@@ -438,7 +438,7 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
       lats         = inp%ydims(1)*pi/180.0
       latn         = inp%ydims(2)*pi/180.0
       h_max        = 2000.0
-      h_edge       = inp%double_gyre_h_edge   ! MOM6 EDGE_DEPTH, default 100 m
+      h_edge       = inp%double_gyre_h_edge   ! wall depth, default 100 m
       slope_scale  = 4.0e5
       tau0         = inp%double_gyre_tau0
       delta_corner = 30.0

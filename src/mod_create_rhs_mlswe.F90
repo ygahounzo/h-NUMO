@@ -339,7 +339,7 @@ contains
         if (inp%explicit_coriolis) cor_fac_l = 1.0
 
         Pstress  = (gravity/init%alpha_mlswe(1))           * 50.0
-        Pbstress = (gravity/init%alpha_mlswe(inp%nlayers)) * 10.0
+        Pbstress = (gravity/init%alpha_mlswe(inp%nlayers)) * inp%hbbl_mlswe
         ! tempbot sums to -1 over the column; lbot_sign_fix makes it +1 so the layers feel the drag
         Pbdiv    = merge(-Pbstress, Pbstress, inp%lbot_sign_fix)
         bcl%sum_layer_mass_flux = 0.0
@@ -564,7 +564,7 @@ contains
         ngly_l    = b%ngly
         nqy_l     = b%nqy
         Pstress_l  = (gravity/init%alpha_mlswe(1))           * 50.0
-        Pbstress_l = (gravity/init%alpha_mlswe(inp%nlayers)) * 10.0
+        Pbstress_l = (gravity/init%alpha_mlswe(inp%nlayers)) * inp%hbbl_mlswe
         ! tempbot sums to -1 over the column; lbot_sign_fix makes it +1 so the layers feel the drag
         Pbdiv_l    = merge(-Pbstress_l, Pbstress_l, inp%lbot_sign_fix)
         ! Explicit Coriolis for rk3/lsrk3 (2levels: rotation in ti_2levels_bcl)
@@ -933,7 +933,7 @@ contains
         npts_l    = b%npts
         nlayers_l = inp%nlayers
         Pstress_l  = (gravity/init%alpha_mlswe(1))           * 50.0
-        Pbstress_l = (gravity/init%alpha_mlswe(inp%nlayers)) * 10.0
+        Pbstress_l = (gravity/init%alpha_mlswe(inp%nlayers)) * inp%hbbl_mlswe
         ! tempbot sums to -1 over the column; lbot_sign_fix makes it +1 so the layers feel the drag
         Pbdiv_l    = merge(-Pbstress_l, Pbstress_l, inp%lbot_sign_fix)
         ! Explicit Coriolis for rk3/lsrk3 (2levels: rotation in ti_2levels_bcl)
@@ -1167,6 +1167,7 @@ contains
         nface_f   = G%nface
         bd_factor = inp%bcl_diss_fac
         bd_dry    = inp%dry_cutoff
+        if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
 
         !$acc data present(G%face, G%face_type, G%intma,                                              &
         !$acc              mf%imapl, mf%imapr, mf%normal_vector_q, mf%jac_faceq,                     &
@@ -1578,6 +1579,7 @@ contains
         nface_f   = G%nface
         bd_factor = inp%bcl_diss_fac
         bd_dry    = inp%dry_cutoff
+        if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
         nfq       = nface_f*nq_f
         npoin_f   = G%npoin
 
@@ -2178,6 +2180,10 @@ contains
         real :: bd_factor, bd_dry                    ! bcl_diss_fac, dry floor (m)
         real :: diss, pen_dp, pen_u, pen_v, pen_w    ! penalty coefficient and per-variable penalties
         integer :: ngl_f, nq_f, nlayers_f, nface_f
+        logical :: one_sided_corr, recv_thin          ! lbot_one_sided_corr
+        logical, dimension(G%nelem) :: thin_el        ! bottom layer below h_cutoff1 at every node
+        real    :: fn_bot, sum_up, dp_thin_bot, pen_bot, corr_bot
+        integer :: e, iup, ii, jj, kk
 
         ngl_f     = b%ngl
         nq_f      = b%nq
@@ -2185,6 +2191,24 @@ contains
         nface_f   = G%nface
         bd_factor = inp%bcl_diss_fac
         bd_dry    = inp%dry_cutoff
+        if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
+
+        ! lbot_one_sided_corr: an element is thin if its bottom layer is below h_cutoff1 at every node
+        one_sided_corr = inp%lbot_one_sided_corr
+        if (one_sided_corr) then
+            dp_thin_bot = (gravity / init%alpha_mlswe(nlayers_f)) * inp%h_cutoff1
+            do e = 1, G%nelem
+                thin_el(e) = .true.
+                do kk = 1, size(G%intma,3)
+                    do jj = 1, size(G%intma,2)
+                        do ii = 1, size(G%intma,1)
+                            I = G%intma(ii,jj,kk,e)
+                            if (qprime_df(1,I,nlayers_f) >= dp_thin_bot) thin_el(e) = .false.
+                        end do
+                    end do
+                end do
+            end do
+        end if
 
         ! One thread per (face, quadrature point)
         do ifq = 1, nface_f*nq_f
@@ -2336,11 +2360,14 @@ contains
 
             end do
 
+            pen_bot = 0.0
+
             ! Internal-wave LLF penalty (bcl_diss_fac)
             if (bd_factor > 0.0) then
                 diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, dp_lr, bd_factor, bd_dry, gravity)
                 do k = 1, nlayers_f
                     pen_dp = diss*(dp_lr(1,k) - dp_lr(2,k))
+                    if (k == nlayers_f) pen_bot = pen_dp
                     pen_u  = diss*(udpl(k) - udpr(k))
                     pen_v  = diss*(vdpl(k) - vdpr(k))
                     pen_w  = diss*(wdpl(k) - wdpr(k))
@@ -2381,6 +2408,7 @@ contains
                 dp_flux(1,k) = dp_flux(1,k) + weight * dp_deficit(1)
                 dp_flux(2,k) = dp_flux(2,k) + weight * dp_deficit(2)
                 dp_flux(3,k) = dp_flux(3,k) + weight * dp_deficit(3)
+                if (k == nlayers_f) corr_bot = weight*(nxl*dp_deficit(1) + nyl*dp_deficit(2) + nzl*dp_deficit(3))
 
                 weight = dp_lr(1,k) / (sum(abs(dp_lr(1,1:nlayers_f))+eps1))
                 if ((uu_dp_flux_deficit(1)*nxl + uu_dp_flux_deficit(2)*nyl + uu_dp_flux_deficit(3)*nzl) < 0.0) &
@@ -2403,6 +2431,29 @@ contains
                 wdp_flux(2,k) = wdp_flux(2,k) + weight * ww_dp_flux_deficit(2)
                 wdp_flux(3,k) = wdp_flux(3,k) + weight * ww_dp_flux_deficit(3)
             end do
+
+            ! lbot_one_sided_corr: the btp correction share and penalty of the bottom-layer mass flux
+            ! into a thin element go to the layers above (upwind dp weights); the column flux is unchanged.
+            if (one_sided_corr) then
+                fn_bot = pen_bot + corr_bot
+                recv_thin = .false.
+                if (fn_bot > 0.0 .and. er > 0) recv_thin = thin_el(er)
+                if (fn_bot < 0.0) recv_thin = thin_el(el)
+                if (recv_thin) then
+                    iup = 1
+                    if (fn_bot < 0.0) iup = 2
+                    sum_up = sum(abs(dp_lr(iup,1:nlayers_f-1))) + eps1
+                    do k = 1, nlayers_f-1
+                        weight = abs(dp_lr(iup,k)) / sum_up
+                        dp_flux(1,k) = dp_flux(1,k) + weight*fn_bot*nxl
+                        dp_flux(2,k) = dp_flux(2,k) + weight*fn_bot*nyl
+                        dp_flux(3,k) = dp_flux(3,k) + weight*fn_bot*nzl
+                    end do
+                    dp_flux(1,nlayers_f) = dp_flux(1,nlayers_f) - fn_bot*nxl
+                    dp_flux(2,nlayers_f) = dp_flux(2,nlayers_f) - fn_bot*nyl
+                    dp_flux(3,nlayers_f) = dp_flux(3,nlayers_f) - fn_bot*nzl
+                end if
+            end if
 
             z_face(:,1:nlayers_f+1) = 0.0; p_face(:,1:nlayers_f+1) = 0.0
             z_edge_plus(1:nlayers_f+1) = 0.0; z_edge_minus(1:nlayers_f+1) = 0.0
@@ -2674,6 +2725,7 @@ contains
         nface_f   = G%nface
         bd_factor = inp%bcl_diss_fac
         bd_dry    = inp%dry_cutoff
+        if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
 
         bcl%sum_layer_mass_flux_face = 0.0
 
@@ -2981,7 +3033,7 @@ contains
         real :: g_over_alpha(inp%nlayers)
         logical :: is_dry_l, is_dry_r
         integer :: ngl_f, nq_f, nlayers_f, nface_f
-        real    :: dry_cutoff_l
+        real    :: dry_cutoff_l, bd_dry
         real    :: bd_factor, diss, pen_dp           ! bcl_diss_fac, penalty coefficient, penalty
 
         ngl_f     = b%ngl
@@ -2990,6 +3042,8 @@ contains
         nface_f   = G%nface
         dry_cutoff_l = inp%dry_cutoff
         bd_factor = inp%bcl_diss_fac
+        bd_dry    = inp%dry_cutoff
+        if (inp%lbcl_diss_thin) bd_dry = max(inp%dry_cutoff, inp%h_cutoff1)   ! no penalty on thin layers
 
         !$acc data present(G%face, G%face_type, G%intma,                          &
         !$acc               mf%imapl, mf%imapr, mf%normal_vector_q, mf%jac_faceq, &
@@ -3003,7 +3057,7 @@ contains
         !$acc           wq, nxl, nyl, nzl, hi, dpl, dpr, uu, vv, ww, un,          &
         !$acc           ul, ur, vl, vr, wl, wr, dp_deficit, weight,               &
         !$acc           is_dry_l, is_dry_r, diss, pen_dp)                         &
-        !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nface_f, dry_cutoff_l, bd_factor)
+        !$acc   firstprivate(ngl_f, nq_f, nlayers_f, nface_f, dry_cutoff_l, bd_factor, bd_dry)
         do iface = 1, nface_f
 
             if (G%face_type(iface) == 2) cycle
@@ -3121,7 +3175,7 @@ contains
 
             ! Internal-wave LLF penalty (bcl_diss_fac)
             if (bd_factor > 0.0) then
-                diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, dp_lr, bd_factor, dry_cutoff_l, gravity)
+                diss = internal_wave_diss(nlayers_f, init%alpha_mlswe, dp_lr, bd_factor, bd_dry, gravity)
                 !$acc loop seq
                 do k = 1, nlayers_f
                     pen_dp = diss*(dp_lr(1,k) - dp_lr(2,k))

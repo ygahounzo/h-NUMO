@@ -147,13 +147,18 @@ module mod_barotropic_terms
         real :: pprime_k, pprime_k1
         real :: H_b, H_bclq, flux(3,3), pbq, hi, dry_k
         real :: pp_k, up_k, vp_k, wp_k
-        logical :: has_w
+        real :: pbl_l, dbot, wbl, ubl, vbl, wwbl, pk, uk, vk, wk   ! bottom-boundary-layer drag average
+        logical :: has_w, bbl_l
 
         npoin_l   = G%npoin
         npoin_q_l = G%npoin_q
         nlayers_l = inp%nlayers
         npts_l    = b%npts
         has_w     = (inp%nvar_bcl == 4) ! sphere: w carried
+        ! Bottom boundary layer (hbbl_mlswe) in pressure, as the layer split of the stress
+        ! (tempbot, mod_create_rhs_mlswe)
+        bbl_l     = (inp%botfr /= 0)
+        pbl_l     = (gravity/alpha_mlswe(nlayers_l)) * inp%hbbl_mlswe
 
         ! One thread per node
         !$acc parallel loop async(1) default(present) gang vector         &
@@ -239,8 +244,9 @@ module mod_barotropic_terms
         ! Layer coefficients at the quad points
         !$acc parallel loop async(1) default(present) gang vector                  &
         !$acc    private(pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1,              &
-        !$acc            H_b, H_bclq, flux, pbq, hi, I)                            &
-        !$acc    firstprivate(npoin_q_l, nlayers_l, npts_l, has_w)                 &
+        !$acc            H_b, H_bclq, flux, pbq, hi, I, dbot, wbl, ubl, vbl, wwbl,  &
+        !$acc            pk, uk, vk, wk)                                           &
+        !$acc    firstprivate(npoin_q_l, nlayers_l, npts_l, has_w, bbl_l, pbl_l)   &
         !$acc    present(tsp%indexq, tsp%psih, qprime_df, alpha_mlswe, pbprime_df, &
         !$acc            btp%bcl_H, btp%bcl_flux, btp%bcl_btp_flux, btp%pbq)
         do Iq = 1, npoin_q_l
@@ -297,6 +303,36 @@ module mod_barotropic_terms
               pprime_k = pprime_k1
            end do
            ! pp_k, up_k, vp_k, wp_k: bottom layer
+
+           ! Bottom layer thinner than the bottom boundary layer (a film on a shelf, held at
+           ! rest): drag over the bottom boundary layer, the layers that feel the stress.
+           ! Velocity = its thickness-weighted average, thickness (botfr 1) = its thickness.
+           if (bbl_l .and. pp_k < pbl_l) then
+              dbot = 0.0;  ubl = 0.0;  vbl = 0.0;  wwbl = 0.0
+              !$acc loop seq
+              do k = nlayers_l, 1, -1
+                 pk = 0.0;  uk = 0.0;  vk = 0.0;  wk = 0.0
+                 !$acc loop seq
+                 do ip = 1, npts_l
+                    I  = tsp%indexq(ip, Iq)
+                    pk = pk + tsp%psih(ip, Iq) * qprime_df(1, I, k)
+                    uk = uk + tsp%psih(ip, Iq) * qprime_df(2, I, k)
+                    vk = vk + tsp%psih(ip, Iq) * qprime_df(3, I, k)
+                    if (has_w) wk = wk + tsp%psih(ip, Iq) * qprime_df(4, I, k)
+                 end do
+                 if (pk < (gravity/alpha_mlswe(k)) * inp%dry_cutoff) then
+                    pk = (gravity/alpha_mlswe(k)) * inp%dry_cutoff
+                    uk = 0.0;  vk = 0.0;  wk = 0.0
+                 end if
+                 wbl  = min(pbl_l, dbot + pk) - dbot
+                 dbot = dbot + wbl
+                 ubl  = ubl  + wbl * uk
+                 vbl  = vbl  + wbl * vk
+                 wwbl = wwbl + wbl * wk
+              end do
+              pp_k = dbot
+              up_k = ubl / dbot;  vp_k = vbl / dbot;  wp_k = wwbl / dbot
+           end if
 
            btp%bcl_H(Iq) = H_b
            btp%pbq(Iq)   = pbq

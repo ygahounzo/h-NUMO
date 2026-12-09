@@ -61,12 +61,12 @@ module mod_input
       real(kind=r8) :: double_gyre_tau0  ! double_gyre_sph wind amplitude (Pa)
       real(kind=r8) :: double_gyre_delta_int ! double_gyre_sph rounding of the outcrop kink (m)
       real(kind=r8) :: double_gyre_h_film    ! double_gyre_sph initial lower-layer film (m); <= 0: max(1, dry_cutoff)
-      real(kind=r8) :: double_gyre_h_edge    ! double_gyre_sph depth at the W/E/N walls (m), MOM6 EDGE_DEPTH
+      real(kind=r8) :: double_gyre_h_edge    ! double_gyre_sph depth at the W/E/N walls (m)
       integer       :: method_visc
       integer       :: botfr
       logical       :: lbot_sign_fix  ! layer bottom-stress split with the drag sign (default off: old sign)
       real(kind=r8) :: kv_bbl_mlswe   ! bottom-boundary-layer viscosity (m2/s), MOM6 style; 0: off
-      real(kind=r8) :: hbbl_mlswe     ! bottom-boundary-layer thickness (m) for kv_bbl_mlswe
+      real(kind=r8) :: hbbl_mlswe     ! bottom-boundary-layer thickness (m): bottom stress and kv_bbl_mlswe
       integer       :: adjust_H_vertical_sum
       integer       :: adjust_bcl_mom_flux
       real(kind=r8) :: visc_mlswe
@@ -77,6 +77,9 @@ module mod_input
       real(kind=r8) :: bcl_diss_fac  ! internal-wave LLF penalty on the layer fluxes (0 = off, 1 = full)
       real(kind=r8) :: c_APE
       real(kind=r8) :: h_cutoff1, h_cutoff2
+      logical       :: lbcl_diss_thin ! internal-wave penalty off where a layer is thinner than h_cutoff1
+      logical       :: lbot_thin_still ! thin bottom layer: velocity ramps to rest, no btp correction below h_cutoff1
+      logical       :: lbot_one_sided_corr ! btp correction share and penalty of the bottom-layer flux into a thin element go to the layers above
 
       !-----------------------------------------------------------------------
       ! Namelist Variables
@@ -299,6 +302,9 @@ module mod_input
       real(kind=r8) :: dry_cutoff = 1.0e-10
       real(kind=r8) :: bcl_diss_fac = 0.0_r8  ! internal-wave LLF penalty on the layer fluxes (0 = off, 1 = full)
       real(kind=r8) :: h_cutoff1 = 0.0, h_cutoff2 = 0.0
+      logical :: lbcl_diss_thin = .false.        ! bcl_diss_fac penalty off if a layer on either side is < h_cutoff1
+      logical :: lbot_thin_still = .false.       ! bottom layer below h_cutoff1 blends toward rest, not the layer above
+      logical :: lbot_one_sided_corr = .false.   ! btp correction share and penalty of the flux into a thin element go up
    
       !-----------------------------------------------------------------------
       ! Namelist Variables
@@ -491,7 +497,7 @@ module mod_input
          f0, beta, dry_cutoff, bcl_diss_fac, c_APE, h_cutoff1, h_cutoff2, &
          bcl_time_method, rk_bcl_FS, rho_layers, double_gyre_tau0, double_gyre_delta_int, double_gyre_h_film, double_gyre_h_edge, &
          C_smag, lwrite_vorticity, lgpu_kernels, lradial_sphere_normal, btp_collocation, &
-         lbtp_visc_held
+         lbtp_visc_held, lbcl_diss_thin, lbot_thin_still, lbot_one_sided_corr
  
      namelist /gridnl/ nelx, nely, nelz, nopx, nopy, nopz, xdims, ydims, ztop, zbottom, &
          geometry_type, &
@@ -794,6 +800,9 @@ module mod_input
       inp%lradial_sphere_normal          = lradial_sphere_normal
       inp%btp_collocation                = btp_collocation
       inp%lbtp_visc_held                 = lbtp_visc_held
+      inp%lbcl_diss_thin                 = lbcl_diss_thin
+      inp%lbot_thin_still                = lbot_thin_still
+      inp%lbot_one_sided_corr            = lbot_one_sided_corr
       inp%lico_mesh_external             = lico_mesh_external
       if(lico_mesh_external.and.trim(geometry_type)/="sphere_ico") &
          error stop "lico_mesh_external requires sphere_ico"
@@ -841,6 +850,12 @@ module mod_input
       inp%llinear_pert                   = llinear_pert
       inp%bcl_time_method                = bcl_time_method
       inp%rk_bcl_FS                      = rk_bcl_FS
+      if (botfr /= 0 .and. .not. (hbbl_mlswe > 0.0)) error stop "botfr /= 0 needs hbbl_mlswe > 0 (m)"
+      if (lbcl_diss_thin .and. h_cutoff1 <= 0.0) error stop "lbcl_diss_thin needs h_cutoff1 > 0 (m)"
+      if (lbot_thin_still .and. h_cutoff1 <= 0.0) error stop "lbot_thin_still needs h_cutoff1 > 0 (m)"
+      if (lbot_thin_still .and. inp%lgpu_kernels) error stop "lbot_thin_still requires CPU kernels"
+      if (lbot_one_sided_corr .and. h_cutoff1 <= 0.0) error stop "lbot_one_sided_corr needs h_cutoff1 > 0 (m)"
+      if (lbot_one_sided_corr .and. inp%lgpu_kernels) error stop "lbot_one_sided_corr requires CPU kernels"
 
       ! Coriolis in the baroclinic momentum: explicit in the volume RHS for the
       ! RK methods, semi-implicit nodal rotation for 2levels (ti_2levels_bcl).

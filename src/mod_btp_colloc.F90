@@ -96,7 +96,8 @@ contains
 
       integer :: I, k, nv, npoin_l, nlayers_l, iarr, ichk
       real    :: pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1, H_b, flux(3,3), g_l, dry_l
-      logical :: has_w
+      real    :: pbl_l, dbot, wbl, ubl, vbl, wwbl, pk, uk, vk, wk   ! bottom-boundary-layer drag average
+      logical :: has_w, bbl_l
 
       nv        = inp%nvar_btp - 2
       has_w     = (inp%nvar_bcl == 4)
@@ -104,6 +105,10 @@ contains
       nlayers_l = inp%nlayers
       g_l       = gravity
       dry_l     = inp%dry_cutoff
+      ! Bottom boundary layer (hbbl_mlswe) in pressure, as the layer split of the stress
+      ! (tempbot, mod_create_rhs_mlswe)
+      bbl_l     = (inp%botfr /= 0)
+      pbl_l     = (gravity/init%alpha_mlswe(nlayers_l)) * inp%hbbl_mlswe
 
       ! Zero the accumulators (ope2_ave_df, uvb_ave_df: mod_rk_mlswe):
       ! one kernel, one gang per (array, chunk)
@@ -142,8 +147,9 @@ contains
       !$acc parallel loop default(present) gang vector async(1)                             &
       !$acc    present(qprime_df, init%alpha_mlswe, btp%bcl_H_df, btp%bcl_flux_df,          &
       !$acc            btp%bcl_btp_flux_df, btp%bcl_pprime_df)                              &
-      !$acc    private(k, pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1, H_b, flux)           &
-      !$acc    firstprivate(nlayers_l, has_w, nv, g_l, dry_l)
+      !$acc    private(k, pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1, H_b, flux,           &
+      !$acc            dbot, wbl, ubl, vbl, wwbl, pk, uk, vk, wk)                           &
+      !$acc    firstprivate(nlayers_l, has_w, nv, g_l, dry_l, bbl_l, pbl_l)
       do I = 1, npoin_l
 
          H_b      = 0.0
@@ -192,6 +198,31 @@ contains
          end do
 
          ! pp_k, up_k, vp_k, wp_k: bottom layer
+
+         ! Bottom layer thinner than the bottom boundary layer (a film on a shelf, held at
+         ! rest): drag over the bottom boundary layer, the layers that feel the stress.
+         ! Velocity = its thickness-weighted average, thickness (botfr 1) = its thickness.
+         if (bbl_l .and. pp_k < pbl_l) then
+            dbot = 0.0;  ubl = 0.0;  vbl = 0.0;  wwbl = 0.0
+            !$acc loop seq
+            do k = nlayers_l, 1, -1
+               pk = qprime_df(1,I,k);  uk = qprime_df(2,I,k);  vk = qprime_df(3,I,k)
+               wk = 0.0
+               if (has_w) wk = qprime_df(4,I,k)
+               if (pk < (g_l/init%alpha_mlswe(k)) * dry_l) then
+                  pk = (g_l/init%alpha_mlswe(k)) * dry_l
+                  uk = 0.0;  vk = 0.0;  wk = 0.0
+               end if
+               wbl  = min(pbl_l, dbot + pk) - dbot
+               dbot = dbot + wbl
+               ubl  = ubl  + wbl * uk
+               vbl  = vbl  + wbl * vk
+               wwbl = wwbl + wbl * wk
+            end do
+            pp_k = dbot
+            up_k = ubl / dbot;  vp_k = vbl / dbot;  wp_k = wwbl / dbot
+         end if
+
          btp%bcl_H_df(I)          = H_b
          btp%bcl_flux_df(:,:,I)   = flux(1:nv,1:nv)
          btp%bcl_btp_flux_df(1,I) = pp_k

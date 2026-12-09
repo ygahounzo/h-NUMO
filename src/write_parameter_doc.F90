@@ -90,12 +90,12 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
       write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_TAU0 = ', inp%double_gyre_tau0, '! double_gyre_sph wind amplitude (Pa)'
       write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_DELTA_INT = ', inp%double_gyre_delta_int, '! rounding of the interface at the outcrop (m)'
       write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_H_FILM = ', inp%double_gyre_h_film, '! initial film (m); <= 0: max(1, dry_cutoff)'
-      write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_H_EDGE = ', inp%double_gyre_h_edge, '! depth at the W/E/N walls (m), MOM6 EDGE_DEPTH'
+      write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_H_EDGE = ', inp%double_gyre_h_edge, '! depth at the W/E/N walls (m)'
    end if
    write(fu,'(a,i0,t55,a)')     'BOTFR = ',           inp%botfr,          '! bottom friction (0 none, 1 cd*h_bot*u, 2 quadratic, 3 linear cd*u)'
    write(fu,'(a,l1,t55,a)')     'LBOT_SIGN_FIX = ',   inp%lbot_sign_fix,  '! layer bottom-stress split with the drag sign'
    write(fu,'(a,es14.6,t55,a)') 'KV_BBL_MLSWE = ',    inp%kv_bbl_mlswe,   '! [m2 s-1] bottom-boundary-layer viscosity (MOM6 style; 0 off)'
-   write(fu,'(a,es14.6,t55,a)') 'HBBL_MLSWE = ',      inp%hbbl_mlswe,     '! [m] bottom-boundary-layer thickness'
+   write(fu,'(a,es14.6,t55,a)') 'HBBL_MLSWE = ',      inp%hbbl_mlswe,     '! [m] bottom-boundary-layer thickness (bottom stress, KV_BBL)'
    write(fu,'(a)')
 
    ! -----------------------------------------------------------------------
@@ -132,6 +132,9 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,l1,t55,a)') 'LSECTOR_MESH_EXTERNAL = ', inp%lsector_mesh_external, '! use supplied EXTERNAL_MESH.inp instead of generating sector grid'
    write(fu,'(a,es14.6,t55,a)') 'H_CUTOFF1 = ',       inp%h_cutoff1,      '! [m] lower health-check thickness threshold'
    write(fu,'(a,es14.6,t55,a)') 'H_CUTOFF2 = ',       inp%h_cutoff2,      '! [m] upper health-check thickness threshold'
+   write(fu,'(a,l1,t55,a)')     'LBCL_DISS_THIN = ',  inp%lbcl_diss_thin, '! penalty off where a layer < h_cutoff1'
+   write(fu,'(a,l1,t55,a)')     'LBOT_THIN_STILL = ', inp%lbot_thin_still, '! thin bottom layer blends to rest'
+   write(fu,'(a,l1,t55,a)')     'LBOT_ONE_SIDED_CORR = ', inp%lbot_one_sided_corr, '! no btp-correction/penalty inflow to thin'
    write(fu,'(a,i0,t55,a)')     'ADJUST_H_VERTICAL_SUM = ', inp%adjust_H_vertical_sum, &
                                                               '! enforce vertical sum conservation (0=off)'
    write(fu,'(a,i0,t55,a)')     'ADJUST_BCL_MOM_FLUX = ',   inp%adjust_bcl_mom_flux, &
