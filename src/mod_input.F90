@@ -40,6 +40,7 @@ module mod_input
       character(len=4)   :: filter_weight_type
       character(len=7)   :: filter_ref
       logical       :: filter_sensor
+      logical       :: filter_bcl_only
       real(kind=r8) :: filter_s0, filter_kappa
       character(len=150) :: fname_root
       character(len=5)   :: out_type
@@ -265,6 +266,7 @@ module mod_input
       character     :: filter_basis_type*8 = 'modal', filter_weight_type*4 = 'erf'
       character     :: filter_ref*7 = 'none'
       logical       :: filter_sensor = .false.                 ! filter only elements flagged by the modal sensor
+      logical       :: filter_bcl_only = .false.               ! filter baroclinic layer momenta only (wet elements), sensor on btp momentum
       real(kind=r8) :: filter_s0 = -5.5, filter_kappa = 0.5   ! sensor threshold (log10) and ramp half-width
       character     :: fname_root*150, out_type*5, fname_initial*100
       character     :: restart_path*100
@@ -470,7 +472,7 @@ module mod_input
          kstages, &
          kstages_bcl, &
          filter_mux, filter_muy, filter_muz, ifilter, &
-         filter_weight_type, filter_basis_type, filter_ref, filter_sensor, filter_s0, filter_kappa, fname_root, out_type, lout_ascii, lout_asciimaya, format_vtk, nvtk_files, vtk_cell_type, &
+         filter_weight_type, filter_basis_type, filter_ref, filter_sensor, filter_bcl_only, filter_s0, filter_kappa, fname_root, out_type, lout_ascii, lout_asciimaya, format_vtk, nvtk_files, vtk_cell_type, &
          write_mesh, &
          fname_initial, &
          restart_path, & 
@@ -651,6 +653,7 @@ module mod_input
       inp%filter_weight_type             = filter_weight_type
       inp%filter_ref                     = filter_ref
       inp%filter_sensor                  = filter_sensor
+      inp%filter_bcl_only                = filter_bcl_only
       inp%filter_s0                      = filter_s0
       inp%filter_kappa                   = filter_kappa
       inp%fname_root                     = fname_root

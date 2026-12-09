@@ -237,7 +237,7 @@ contains
         !$acc enter data copyin(inp)
 
         ! Optional modal filter (ifilter > 0); reference = current state.
-        call bcl_filter_init(G, b, inp, mt, bcl%q_df, btp%qb_df)
+        call bcl_filter_init(G, b, inp, mt, init%alpha_mlswe, bcl%q_df, btp%qb_df)
         ! Optional Chen APE term (c_APE > 0); runs on the device, so after enter data.
         call ape_init(G, b, inp, ref, init%alpha_mlswe)
 

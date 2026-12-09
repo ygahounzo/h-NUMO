@@ -120,6 +120,7 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,a,a,t55,a)')    'FILTER_BASIS_TYPE = "', trim(inp%filter_basis_type), '"', '! legendre or modal'
    write(fu,'(a,a,a,t55,a)')    'FILTER_REF = "', trim(inp%filter_ref), '"', '! none = full state (NUMA), initial = departure from t=0'
    write(fu,'(a,l1,t55,a)')     'FILTER_SENSOR = ', inp%filter_sensor, '! filter only elements flagged by the modal sensor'
+   write(fu,'(a,l1,t55,a)')     'FILTER_BCL_ONLY = ', inp%filter_bcl_only, '! filter baroclinic layer momenta only, wet elements'
    write(fu,'(a,es14.6,t55,a)') 'FILTER_S0 = ', inp%filter_s0, '! sensor threshold, log10(E_top/E_all)'
    write(fu,'(a,es14.6,t55,a)') 'FILTER_KAPPA = ', inp%filter_kappa, '! sensor ramp half-width'
    write(fu,'(a,es14.6,t55,a)') 'DRY_CUTOFF = ',      inp%dry_cutoff,     '! [m] minimum layer thickness (wetting/drying)'
