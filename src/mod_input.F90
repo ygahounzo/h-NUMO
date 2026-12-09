@@ -59,6 +59,9 @@ module mod_input
       real(kind=r8) :: dp_tau_bot
       real(kind=r8) :: dp_tau_wind
       real(kind=r8) :: double_gyre_tau0  ! double_gyre_sph wind amplitude (Pa)
+      real(kind=r8) :: double_gyre_delta_int ! double_gyre_sph rounding of the outcrop kink (m)
+      real(kind=r8) :: double_gyre_h_film    ! double_gyre_sph initial lower-layer film (m); <= 0: max(1, dry_cutoff)
+      real(kind=r8) :: double_gyre_h_edge    ! double_gyre_sph depth at the W/E/N walls (m), MOM6 EDGE_DEPTH
       integer       :: method_visc
       integer       :: botfr
       logical       :: lbot_sign_fix  ! layer bottom-stress split with the drag sign (default off: old sign)
@@ -278,6 +281,9 @@ module mod_input
       real(kind=r8) :: dp_tau_bot = 0.0
       real(kind=r8) :: dp_tau_wind = 0.0
       real(kind=r8) :: double_gyre_tau0 = 0.1_r8  ! double_gyre_sph wind amplitude (Pa)
+      real(kind=r8) :: double_gyre_delta_int = 30.0_r8 ! double_gyre_sph rounding of the interface at the outcrop (m)
+      real(kind=r8) :: double_gyre_h_film = -1.0_r8    ! double_gyre_sph initial film (m); <= 0: max(1 m, dry_cutoff)
+      real(kind=r8) :: double_gyre_h_edge = 100.0_r8   ! double_gyre_sph wall depth (m); > h_max/2: no outcrop
       integer :: method_visc = 0
       integer :: botfr = 0
       logical :: lbot_sign_fix = .false.
@@ -483,7 +489,7 @@ module mod_input
          visc_mlswe, max_shear_dz, adjust_H_vertical_sum, botfr, lbot_sign_fix, kv_bbl_mlswe, hbbl_mlswe, &
          dg_integ_exact, dump_data, lcheck_conserved, ienergy_runtime, adjust_bcl_mom_flux, &
          f0, beta, dry_cutoff, bcl_diss_fac, c_APE, h_cutoff1, h_cutoff2, &
-         bcl_time_method, rk_bcl_FS, rho_layers, double_gyre_tau0, &
+         bcl_time_method, rk_bcl_FS, rho_layers, double_gyre_tau0, double_gyre_delta_int, double_gyre_h_film, double_gyre_h_edge, &
          C_smag, lwrite_vorticity, lgpu_kernels, lradial_sphere_normal, btp_collocation, &
          lbtp_visc_held
  
@@ -663,6 +669,10 @@ module mod_input
       inp%dp_tau_bot                     = dp_tau_bot
       inp%dp_tau_wind                    = dp_tau_wind
       inp%double_gyre_tau0               = double_gyre_tau0
+      if (double_gyre_delta_int < 0.0) error stop "double_gyre_delta_int must be nonnegative"
+      inp%double_gyre_delta_int          = double_gyre_delta_int
+      inp%double_gyre_h_film             = double_gyre_h_film
+      inp%double_gyre_h_edge             = double_gyre_h_edge
       inp%method_visc                    = method_visc
       inp%botfr                          = botfr
       inp%lbot_sign_fix                  = lbot_sign_fix

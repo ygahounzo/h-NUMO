@@ -438,11 +438,13 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
       lats         = inp%ydims(1)*pi/180.0
       latn         = inp%ydims(2)*pi/180.0
       h_max        = 2000.0
-      h_edge       = 100.0
+      h_edge       = inp%double_gyre_h_edge   ! MOM6 EDGE_DEPTH, default 100 m
       slope_scale  = 4.0e5
       tau0         = inp%double_gyre_tau0
       delta_corner = 30.0
       h_film       = max(1.0, inp%dry_cutoff)
+      if (inp%double_gyre_h_film > 0.0) h_film = inp%double_gyre_h_film
+      if (h_film < inp%dry_cutoff) error stop "double_gyre_h_film must be >= dry_cutoff"
 
       ! Interface reduced gravity g' = 0.0098 m s-2
       alpha_mlswe(1) = 1.0/1000.0
@@ -472,8 +474,12 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
       ! Interfaces: smooth max(-h_max/2, zbot + h_film)
       z_interface(:,1) = 0.0
       do I1 = 1, npoin
-         z_interface(I1,2) = zbot_df(I1) + h_film + delta_corner * &
-              softplus((-0.5*h_max - zbot_df(I1) - h_film)/delta_corner)
+         if (inp%double_gyre_delta_int == 0.0) then
+            z_interface(I1,2) = max(-0.5*h_max, zbot_df(I1) + h_film)
+         else
+            z_interface(I1,2) = zbot_df(I1) + h_film + inp%double_gyre_delta_int * &
+                 softplus((-0.5*h_max - zbot_df(I1) - h_film)/inp%double_gyre_delta_int)
+         end if
       end do
       z_interface(:,nlayers+1) = zbot_df(:)
 
