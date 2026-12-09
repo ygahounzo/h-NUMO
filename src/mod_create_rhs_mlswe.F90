@@ -340,8 +340,8 @@ contains
 
         Pstress  = (gravity/init%alpha_mlswe(1))           * 50.0
         Pbstress = (gravity/init%alpha_mlswe(inp%nlayers)) * inp%hbbl_mlswe
-        ! tempbot sums to -1 over the column; lbot_sign_fix makes it +1 so the layers feel the drag
-        Pbdiv    = merge(-Pbstress, Pbstress, inp%lbot_sign_fix)
+        ! Bottom-stress split over the layers in the bottom hbbl_mlswe: tempbot sums to +1
+        Pbdiv = -Pbstress
         bcl%sum_layer_mass_flux = 0.0
 
         !$acc data present(tsp%indexq, tsp%psih, tsp%dpsidx, tsp%dpsidy, tsp%wjac,   &
@@ -565,8 +565,8 @@ contains
         nqy_l     = b%nqy
         Pstress_l  = (gravity/init%alpha_mlswe(1))           * 50.0
         Pbstress_l = (gravity/init%alpha_mlswe(inp%nlayers)) * inp%hbbl_mlswe
-        ! tempbot sums to -1 over the column; lbot_sign_fix makes it +1 so the layers feel the drag
-        Pbdiv_l    = merge(-Pbstress_l, Pbstress_l, inp%lbot_sign_fix)
+        ! Bottom-stress split over the layers in the bottom hbbl_mlswe: tempbot sums to +1
+        Pbdiv_l = -Pbstress_l
         ! Explicit Coriolis for rk3/lsrk3 (2levels: rotation in ti_2levels_bcl)
         cor_fac_l = 0.0
         if (inp%explicit_coriolis) cor_fac_l = 1.0
@@ -934,8 +934,8 @@ contains
         nlayers_l = inp%nlayers
         Pstress_l  = (gravity/init%alpha_mlswe(1))           * 50.0
         Pbstress_l = (gravity/init%alpha_mlswe(inp%nlayers)) * inp%hbbl_mlswe
-        ! tempbot sums to -1 over the column; lbot_sign_fix makes it +1 so the layers feel the drag
-        Pbdiv_l    = merge(-Pbstress_l, Pbstress_l, inp%lbot_sign_fix)
+        ! Bottom-stress split over the layers in the bottom hbbl_mlswe: tempbot sums to +1
+        Pbdiv_l = -Pbstress_l
         ! Explicit Coriolis for rk3/lsrk3 (2levels: rotation in ti_2levels_bcl)
         cor_fac_l = 0.0
         if (inp%explicit_coriolis) cor_fac_l = 1.0

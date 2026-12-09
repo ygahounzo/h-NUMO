@@ -83,9 +83,7 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,es14.6,t55,a)') 'F0 = ',              inp%f0,             '! [s-1] reference Coriolis parameter'
    write(fu,'(a,es14.6,t55,a)') 'BETA = ',            inp%beta,           '! [m-1 s-1] beta-plane parameter'
    write(fu,'(a,es14.6,t55,a)') 'AD_MLSWE = ',        inp%ad_mlswe,       '! [m2 s-1] momentum diffusivity'
-   write(fu,'(a,es14.6,t55,a)') 'CD_MLSWE = ',        inp%cd_mlswe,       '! [m2 s-1] thickness diffusivity'
-   write(fu,'(a,es14.6,t55,a)') 'DP_TAU_BOT = ',      inp%dp_tau_bot,     '! bottom drag coefficient'
-   write(fu,'(a,es14.6,t55,a)') 'DP_TAU_WIND = ',     inp%dp_tau_wind,    '! wind stress coefficient'
+   write(fu,'(a,es14.6,t55,a)') 'CD_MLSWE = ',        inp%cd_mlswe,       '! bottom drag coefficient (botfr 1: s-1, 2: -, 3: m s-1)'
    if (trim(inp%test_case) == 'double_gyre_sph') then
       write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_TAU0 = ', inp%double_gyre_tau0, '! double_gyre_sph wind amplitude (Pa)'
       write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_DELTA_INT = ', inp%double_gyre_delta_int, '! rounding of the interface at the outcrop (m)'
@@ -93,7 +91,6 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
       write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_H_EDGE = ', inp%double_gyre_h_edge, '! depth at the W/E/N walls (m)'
    end if
    write(fu,'(a,i0,t55,a)')     'BOTFR = ',           inp%botfr,          '! bottom friction (0 none, 1 cd*h_bot*u, 2 quadratic, 3 linear cd*u)'
-   write(fu,'(a,l1,t55,a)')     'LBOT_SIGN_FIX = ',   inp%lbot_sign_fix,  '! layer bottom-stress split with the drag sign'
    write(fu,'(a,es14.6,t55,a)') 'KV_BBL_MLSWE = ',    inp%kv_bbl_mlswe,   '! [m2 s-1] bottom-boundary-layer viscosity (MOM6 style; 0 off)'
    write(fu,'(a,es14.6,t55,a)') 'HBBL_MLSWE = ',      inp%hbbl_mlswe,     '! [m] bottom-boundary-layer thickness (bottom stress, KV_BBL)'
    write(fu,'(a)')

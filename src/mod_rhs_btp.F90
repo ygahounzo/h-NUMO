@@ -183,10 +183,10 @@ contains
                vbot = vp_k + vb
                if (botfr_l == 1) then
                   spd = (cd_mlswe_l / gravity) * pp_k
-               elseif (botfr_l == 3) then
-                  spd = cd_mlswe_l / alpha_bot_l
-               else
+               elseif (botfr_l == 2) then
                   spd = (cd_mlswe_l / alpha_bot_l) * sqrt(ubot**2 + vbot**2)
+               else   ! botfr 3 (checked in mod_input)
+                  spd = cd_mlswe_l / alpha_bot_l
                end if
                tb_u = spd * ubot
                tb_v = spd * vbot
