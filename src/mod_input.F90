@@ -63,7 +63,7 @@ module mod_input
       real(kind=r8) :: double_gyre_h_edge    ! double_gyre_sph depth at the W/E/N walls (m)
       integer       :: method_visc
       integer       :: botfr
-      real(kind=r8) :: kv_bbl_mlswe   ! bottom-boundary-layer viscosity (m2/s), MOM6 style; 0: off
+      real(kind=r8) :: kv_bbl_mlswe   ! bottom-boundary-layer viscosity (m2/s); 0: off
       real(kind=r8) :: hbbl_mlswe     ! bottom-boundary-layer thickness (m): bottom stress and kv_bbl_mlswe
       integer       :: adjust_H_vertical_sum
       integer       :: adjust_bcl_mom_flux

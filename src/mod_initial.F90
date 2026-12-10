@@ -179,7 +179,7 @@ module mod_initial
                 call compute_gradient_df(G, inp, b, mt, init%grad_zbot_df, init%zbot_df)
             end if
 
-            ! Barotropic step from the gravity-wave limit: dt_btp < 0 is a fraction of it (as MOM6 DTBT < 0);
+            ! Barotropic step from the gravity-wave limit: dt_btp < 0 is a fraction of it;
             ! the collocated BTP also keeps a given dt_btp at most 98% of it
             call btp_dt_limit(inp, b, G, init)
 

@@ -394,6 +394,7 @@ module mod_initial_mlswe
 
         real    :: pmin, pavg, uavg, vavg, wavg, wsum, wjac, threshold, theta, denom
         real    :: d1, d2, d3, d4, hn
+        real    :: h_up, h_dn          ! element sums of the neighbour layers (compensation layer choice)
         real    :: g_l
         ! Relative reduction of theta: keeps the limited minimum a few ulps above
         ! the threshold despite rounding, and theta < 1 whenever pmin < threshold.
@@ -432,7 +433,8 @@ module mod_initial_mlswe
         !
         ! Pass 1 keeps the column: the change made to layer k (thickness and
         ! momentum) is subtracted from a neighbouring layer kc (the one below; the
-        ! one above for the bottom layer), so sum_k q(:,I,k), and with it the
+        ! one above for the bottom layer, and for a middle layer whose upper
+        ! neighbour is thicker over the element), so sum_k q(:,I,k), and with it the
         ! barotropic pb and momentum, is unchanged at every node. The change has
         ! zero element mean, so every layer keeps its element mass and momentum.
         ! Pass 2 is the independent per-layer limiter, a fallback for the rare
@@ -444,7 +446,7 @@ module mod_initial_mlswe
         !$acc    firstprivate(nelem_l, nlayers_l, nglx_l, ngly_l, nglz_l, nqx_l, nqy_l, nvar_l, npoin_l, has_w, &
         !$acc                 g_l, dry_cutoff_l)                                                                &
         !$acc    private(pmin, pavg, uavg, vavg, wavg, wsum, wjac, threshold, theta, denom,                     &
-        !$acc            d1, d2, d3, d4, hn, I, k, kc, n, m, ipass, has_nan_e, iq, jq, s)
+        !$acc            d1, d2, d3, d4, hn, h_up, h_dn, I, k, kc, n, m, ipass, has_nan_e, iq, jq, s)
         do e = 1, nelem_l
             !$acc loop seq
             do ipass = 1, 2
@@ -516,6 +518,27 @@ module mod_initial_mlswe
                             pmin = min(pmin, s)
                         end do
                     end do
+
+                    ! Middle layer to be limited: compensate in the thicker neighbour (element-mean
+                    ! thickness in m), not always the one below. A layer resting on films (outcropped
+                    ! deeper layers) then keeps its column through the layer above it, as the bottom
+                    ! layer does; the films cannot take its change.
+                    if (k > 1 .and. k < nlayers_l .and. ipass == 1 .and. &
+                        (pavg <= threshold .or. pmin < threshold * (1.0 - 1.0e-10))) then
+                        h_up = 0.0
+                        h_dn = 0.0
+                        !$acc loop seq
+                        do m = 1, ngly_l
+                            !$acc loop seq
+                            do n = 1, nglx_l
+                                I    = G%intma(n,m,1,e)
+                                wjac = mt%jac(n,m,1,e)
+                                h_up = h_up + wjac * q(1,I,k-1)
+                                h_dn = h_dn + wjac * q(1,I,k+1)
+                            end do
+                        end do
+                        if (h_up * alpha(k-1) > h_dn * alpha(k+1)) kc = k - 1
+                    end if
 
                     if (pavg <= threshold .or. pavg /= pavg .or. has_nan_e) then
                         ! Entire element dry (or NaN) -- clamp to minimum, zero momentum.
@@ -599,7 +622,7 @@ module mod_initial_mlswe
       type(basis),     intent(in) :: b
       type(tensor_CS), intent(in) :: tsp
 
-      real,    dimension(3,G%npoin,inp%nlayers), intent(in)  :: q_df
+      real,    dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in)  :: q_df
       real,    dimension(inp%nlayers),            intent(in)  :: alpha
       integer, dimension(G%nelem,inp%nlayers),   intent(out) :: dry_flg
 

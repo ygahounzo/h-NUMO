@@ -44,6 +44,7 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
    real :: h_max, h_edge, slope_scale  ! spoon depth (m), wall depth (m), north shoaling scale (m)
    real :: d0, depth, tau0, tau        ! spoon normalisation (m), local depth (m), wind stress (Pa)
    real :: delta_corner, h_film        ! corner rounding (m), initial lower-layer film (m)
+   real :: z_rest, h_k                 ! double_gyre_sph: interface rest depth, films below it (m)
 
    ! External rotation functions (defined at bottom of this file).
    real :: f_rot1, f_rot2, b_rot1, b_rot2
@@ -421,17 +422,18 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
 
       z_interface(:,nlayers+1) = zbot_df(:)
 
-   case ('double_gyre_sph') ! Wind-driven two-layer double gyre in a closed lon-lat basin:
+   case ('double_gyre_sph') ! Wind-driven layered double gyre in a closed lon-lat basin:
                              ! setup of Zhang et al. (2026, JAMES, Sec. 3.2).
                              ! Basin = xdims (lon) x ydims (lat), e.g. 0-22E, 30-50N.
                              ! Spoon bottom: sin-shaped shoaling to h_edge at the west/east walls,
                              ! exponential shoaling to h_edge at the north wall, clipped at h_max.
-                             ! Interface at -h_max/2, lowered to a film h_film above shallower bottom.
+                             ! Interface k at -(k-1)/nlayers h_max (-h_max/2 for two layers), lowered
+                             ! to (nlayers-k+1) films h_film above a shallower bottom.
                              ! At rest; zonal wind tau0 (1 - cos(2 pi (lat - lats)/(latn - lats))).
 
       if (trim(inp%geometry_type) /= 'sphere_sector') &
          error stop "double_gyre_sph requires geometry_type = 'sphere_sector'"
-      if (nlayers /= 2) error stop "double_gyre_sph requires nlayers = 2"
+      if (nlayers < 2) error stop "double_gyre_sph requires nlayers >= 2"
 
       lonw         = inp%xdims(1)*pi/180.0
       lone         = inp%xdims(2)*pi/180.0
@@ -446,9 +448,10 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
       if (inp%double_gyre_h_film > 0.0) h_film = inp%double_gyre_h_film
       if (h_film < inp%dry_cutoff) error stop "double_gyre_h_film must be >= dry_cutoff"
 
-      ! Interface reduced gravity g' = 0.0098 m s-2
-      alpha_mlswe(1) = 1.0/1000.0
-      alpha_mlswe(2) = 1.0/1001.0
+      ! Interface reduced gravity g' = 0.0098 m s-2 (density step 1 kg m-3 per layer)
+      do k = 1, nlayers
+         alpha_mlswe(k) = 1.0/(1000.0 + real(k-1))
+      end do
 
       ! Spoon normalisation: h_max at the basin centre; deeper parts are clipped
       d0 = (h_max - h_edge) / (1.0 - exp(-0.5*(latn - lats)*earth_radius/slope_scale))**2
@@ -471,15 +474,19 @@ subroutine initial_conditions_sphere(q_df, pbprime_df, qb_df, alpha_mlswe, &
          tau_wind_df(2,I1) =  tau*cos(olon)
       end do
 
-      ! Interfaces: smooth max(-h_max/2, zbot + h_film)
+      ! Interfaces: smooth max(-(k-1)/nlayers h_max, zbot + (nlayers-k+1) h_film)
       z_interface(:,1) = 0.0
-      do I1 = 1, npoin
-         if (inp%double_gyre_delta_int == 0.0) then
-            z_interface(I1,2) = max(-0.5*h_max, zbot_df(I1) + h_film)
-         else
-            z_interface(I1,2) = zbot_df(I1) + h_film + inp%double_gyre_delta_int * &
-                 softplus((-0.5*h_max - zbot_df(I1) - h_film)/inp%double_gyre_delta_int)
-         end if
+      do k = 2, nlayers
+         z_rest = -(real(k-1)/real(nlayers))*h_max
+         h_k    = real(nlayers-k+1)*h_film
+         do I1 = 1, npoin
+            if (inp%double_gyre_delta_int == 0.0) then
+               z_interface(I1,k) = max(z_rest, zbot_df(I1) + h_k)
+            else
+               z_interface(I1,k) = zbot_df(I1) + h_k + inp%double_gyre_delta_int * &
+                    softplus((z_rest - zbot_df(I1) - h_k)/inp%double_gyre_delta_int)
+            end if
+         end do
       end do
       z_interface(:,nlayers+1) = zbot_df(:)
 

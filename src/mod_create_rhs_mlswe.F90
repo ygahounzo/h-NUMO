@@ -148,10 +148,10 @@ contains
     !   dp_k du_k/dt = c_{k-1/2} (u_{k-1} - u_k) - c_{k+1/2} (u_k - u_{k+1}),
     !   c_{k+1/2} = g rho Kv / dz_{k+1/2}, dz the harmonic mean of the layer thicknesses.
     ! The column sum, i.e. the barotropic momentum, is unchanged.
-    ! kv_bbl_mlswe > 0: MOM6 bottom boundary layer (find_coupling_coef, BOTTOMDRAGLAW). At an interface
+    ! kv_bbl_mlswe > 0: bottom boundary layer viscosity. At an interface
     ! z above the bottom, Kv -> Kv + (kv_bbl - Kv) botfn, botfn = 1/(1 + 0.09 (z/hbbl)^6), and dz is
     ! the arithmetic mean, blended toward hbbl when larger. Thin bottom layers then move with the
-    ! layer above (coupling ~ kv_bbl/hbbl), while the interior keeps Kv. MOM6: kv_bbl = Cd U_bg h_bbl,
+    ! layer above (coupling ~ kv_bbl/hbbl), while the interior keeps Kv. Typically kv_bbl = Cd U_bg h_bbl,
     ! at least Kv.
     subroutine bcl_apply_implicit_vertical_viscosity(G, inp, b, mf, init, tsp, mt, bcl, q_df, qb_df)
 
@@ -189,7 +189,7 @@ contains
         lbbl_l    = inp%kv_bbl_mlswe > 0.0
         dt_g      = inp%dt * gravity
         kv_l      = max(inp%ad_mlswe, 0.0)
-        kv_bbl_l  = max(inp%kv_bbl_mlswe, kv_l)   ! MOM6: kv_bbl >= Kv_BBL_min (default KV)
+        kv_bbl_l  = max(inp%kv_bbl_mlswe, kv_l)   ! kv_bbl at least Kv
         hbbl_l    = inp%hbbl_mlswe
 
         !$acc parallel loop default(present) gang vector present(q_df, init%alpha_mlswe) &
@@ -209,7 +209,7 @@ contains
 
             ! dt c_{k+1/2} below layer k
             if (lbbl_l) then
-                ! MOM6 bottom boundary layer, from the bottom up (zab: interface height above the bottom)
+                ! Bottom boundary layer, from the bottom up (zab: interface height above the bottom)
                 zab = 0.0
                 !$acc loop seq
                 do k = nlayers_l-1, 1, -1

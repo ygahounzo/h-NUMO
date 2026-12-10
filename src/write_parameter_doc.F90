@@ -91,7 +91,7 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
       write(fu,'(a,es14.6,t55,a)') 'DOUBLE_GYRE_H_EDGE = ', inp%double_gyre_h_edge, '! depth at the W/E/N walls (m)'
    end if
    write(fu,'(a,i0,t55,a)')     'BOTFR = ',           inp%botfr,          '! bottom friction (0 none, 1 cd*h_bot*u, 2 quadratic, 3 linear cd*u)'
-   write(fu,'(a,es14.6,t55,a)') 'KV_BBL_MLSWE = ',    inp%kv_bbl_mlswe,   '! [m2 s-1] bottom-boundary-layer viscosity (MOM6 style; 0 off)'
+   write(fu,'(a,es14.6,t55,a)') 'KV_BBL_MLSWE = ',    inp%kv_bbl_mlswe,   '! [m2 s-1] bottom-boundary-layer viscosity (0 off)'
    write(fu,'(a,es14.6,t55,a)') 'HBBL_MLSWE = ',      inp%hbbl_mlswe,     '! [m] bottom-boundary-layer thickness (bottom stress, KV_BBL)'
    write(fu,'(a)')
 

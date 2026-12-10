@@ -82,7 +82,10 @@ contains
                                 G%face_type(iface), b, G)) nflip = nflip + 1
         end do
         call MPI_Allreduce(nflip, nflip_all, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
-        lflip_mesh = (nflip_all > 0)
+        ! The count above sees only faces inside a rank: a partition can put every flipped face
+        ! on a rank boundary. External sector meshes (unstructured) therefore always align the
+        ! MPI faces; the alignment is consistent on both ranks for any mesh.
+        lflip_mesh = (nflip_all > 0) .or. inp%lsector_mesh_external
         if (lflip_mesh .and. irank == irank0) print '(a,i8)', ' mod_face: flipped local faces (unstructured mesh): ', nflip_all
 
         !Create IMAP-DG for the sphere / non-conforming grid
