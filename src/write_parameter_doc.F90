@@ -93,6 +93,7 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,i0,t55,a)')     'BOTFR = ',           inp%botfr,          '! bottom friction (0 none, 1 cd*h_bot*u, 2 quadratic, 3 linear cd*u)'
    write(fu,'(a,es14.6,t55,a)') 'KV_BBL_MLSWE = ',    inp%kv_bbl_mlswe,   '! [m2 s-1] bottom-boundary-layer viscosity (0 off)'
    write(fu,'(a,es14.6,t55,a)') 'HBBL_MLSWE = ',      inp%hbbl_mlswe,     '! [m] bottom-boundary-layer thickness (bottom stress, KV_BBL)'
+   write(fu,'(a,es14.6,t55,a)') 'HWIND_MLSWE = ',     inp%hwind_mlswe,    '! [m] depth over which the wind stress is spread'
    write(fu,'(a)')
 
    ! -----------------------------------------------------------------------
@@ -120,7 +121,6 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,a,a,t55,a)')    'FILTER_BASIS_TYPE = "', trim(inp%filter_basis_type), '"', '! legendre or modal'
    write(fu,'(a,a,a,t55,a)')    'FILTER_REF = "', trim(inp%filter_ref), '"', '! none = full state (NUMA), initial = departure from t=0'
    write(fu,'(a,l1,t55,a)')     'FILTER_SENSOR = ', inp%filter_sensor, '! filter only elements flagged by the modal sensor'
-   write(fu,'(a,l1,t55,a)')     'FILTER_BCL_ONLY = ', inp%filter_bcl_only, '! filter baroclinic layer momenta only, wet elements'
    write(fu,'(a,es14.6,t55,a)') 'FILTER_S0 = ', inp%filter_s0, '! sensor threshold, log10(E_top/E_all)'
    write(fu,'(a,es14.6,t55,a)') 'FILTER_KAPPA = ', inp%filter_kappa, '! sensor ramp half-width'
    write(fu,'(a,es14.6,t55,a)') 'DRY_CUTOFF = ',      inp%dry_cutoff,     '! [m] minimum layer thickness (wetting/drying)'
@@ -130,9 +130,6 @@ subroutine write_parameter_doc(gg, inp, b, numproc)
    write(fu,'(a,l1,t55,a)') 'LSECTOR_MESH_EXTERNAL = ', inp%lsector_mesh_external, '! use supplied EXTERNAL_MESH.inp instead of generating sector grid'
    write(fu,'(a,es14.6,t55,a)') 'H_CUTOFF1 = ',       inp%h_cutoff1,      '! [m] lower health-check thickness threshold'
    write(fu,'(a,es14.6,t55,a)') 'H_CUTOFF2 = ',       inp%h_cutoff2,      '! [m] upper health-check thickness threshold'
-   write(fu,'(a,l1,t55,a)')     'LBCL_DISS_THIN = ',  inp%lbcl_diss_thin, '! penalty off where a layer < h_cutoff1'
-   write(fu,'(a,l1,t55,a)')     'LBOT_THIN_STILL = ', inp%lbot_thin_still, '! thin bottom layer blends to rest'
-   write(fu,'(a,l1,t55,a)')     'LBOT_ONE_SIDED_CORR = ', inp%lbot_one_sided_corr, '! no btp-correction/penalty inflow to thin'
    write(fu,'(a,i0,t55,a)')     'ADJUST_H_VERTICAL_SUM = ', inp%adjust_H_vertical_sum, &
                                                               '! enforce vertical sum conservation (0=off)'
    write(fu,'(a,i0,t55,a)')     'ADJUST_BCL_MOM_FLUX = ',   inp%adjust_bcl_mom_flux, &

@@ -405,6 +405,8 @@ module mod_initial_mlswe
         logical :: has_w, has_nan_e
         integer :: iq, jq
         real    :: s
+        logical :: limited     ! pass 1 changed this element
+        integer :: jstat
 
         nelem_l      = G%nelem
         nlayers_l    = inp%nlayers
@@ -437,8 +439,8 @@ module mod_initial_mlswe
         ! neighbour is thicker over the element), so sum_k q(:,I,k), and with it the
         ! barotropic pb and momentum, is unchanged at every node. The change has
         ! zero element mean, so every layer keeps its element mass and momentum.
-        ! Pass 2 is the independent per-layer limiter, a fallback for the rare
-        ! case where the compensation pushes a neighbour below its threshold.
+        ! Pass 2 is the fallback for the case where the compensation pushes a neighbour
+        ! below its threshold: poslim_joint, which also keeps the column.
         !
         ! DG elements own their nodes exclusively -- no cross-element races on q.
         !$acc parallel loop default(present) gang async(1)                                                      &
@@ -446,10 +448,21 @@ module mod_initial_mlswe
         !$acc    firstprivate(nelem_l, nlayers_l, nglx_l, ngly_l, nglz_l, nqx_l, nqy_l, nvar_l, npoin_l, has_w, &
         !$acc                 g_l, dry_cutoff_l)                                                                &
         !$acc    private(pmin, pavg, uavg, vavg, wavg, wsum, wjac, threshold, theta, denom,                     &
-        !$acc            d1, d2, d3, d4, hn, h_up, h_dn, I, k, kc, n, m, ipass, has_nan_e, iq, jq, s)
+        !$acc            d1, d2, d3, d4, hn, h_up, h_dn, I, k, kc, n, m, ipass, has_nan_e, iq, jq, s,        &
+        !$acc            limited)
         do e = 1, nelem_l
+            limited = .false.
             !$acc loop seq
             do ipass = 1, 2
+#ifndef _OPENACC
+                ! Pass 2: all layers together, keeps the column at every node. The per-layer pass
+                ! below remains for elements where that is not possible (and in OpenACC builds).
+                if (ipass == 2) then
+                    if (.not. limited) exit
+                    call poslim_joint(b, G, inp, mt, q, alpha, e, jstat)
+                    if (jstat < 2) exit
+                end if
+#endif
                 !$acc loop seq
                 do k = 1, nlayers_l
                     threshold = (g_l / alpha(k)) * dry_cutoff_l
@@ -542,6 +555,7 @@ module mod_initial_mlswe
 
                     if (pavg <= threshold .or. pavg /= pavg .or. has_nan_e) then
                         ! Entire element dry (or NaN) -- clamp to minimum, zero momentum.
+                        limited = .true.
                         !$acc loop seq
                         do m = 1, ngly_l
                             !$acc loop seq
@@ -561,6 +575,7 @@ module mod_initial_mlswe
                         end do
                     else if (pmin < threshold * (1.0 - 1.0e-10)) then
                         ! Zhang-Shu: scale toward element average so min(h) >= threshold.
+                        limited = .true.
                         ! Evaluated as avg + theta*(q - avg): the form q + (theta-1)*(q - avg)
                         ! cancels when theta ~ 1 and left nodes a rounding error below zero
                         ! (dry_cutoff = 0), and a negative below eps*pavg made theta round to
@@ -605,6 +620,130 @@ module mod_initial_mlswe
 
     end subroutine poslimiter
 
+
+    !------------------------------------------------------------------!
+    ! Joint positivity limiter of one element (fallback of poslimiter).
+    !   q_k <- t_k + theta (q_k - t_k),  t_k = thr_k + r_k (P - sum thr),  P = sum_k q_k
+    ! r_k: share of layer k in the element-mean column above the films; one theta for all layers.
+    ! sum_k t_k = P at every node and mean(t_k) = mean(q_k), so the column and the layer masses
+    ! are unchanged. Momentum: same theta, target r_k M + mean(m_k) - r_k mean(M).
+    ! istat: 0 nothing to do, 1 limited, 2 not possible (NaN, or column thinner than the films)
+    !------------------------------------------------------------------!
+    subroutine poslim_joint(b, G, inp, mt, q, alpha, e, istat)
+        use mod_constants, only: gravity
+        implicit none
+        type(basis),   intent(in)    :: b
+        type(grid),    intent(in)    :: G
+        type(input),   intent(in)    :: inp
+        type(metrics), intent(in)    :: mt
+        real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(inout) :: q
+        real, dimension(inp%nlayers), intent(in) :: alpha
+        integer, intent(in)  :: e
+        integer, intent(out) :: istat
+
+        real :: thr(inp%nlayers), r(inp%nlayers), qm(inp%nvar_bcl,inp%nlayers), cm(inp%nvar_bcl)
+        real :: qe(inp%nvar_bcl,b%nglx,b%ngly,inp%nlayers), te(inp%nvar_bcl,b%nglx,b%ngly,inp%nlayers)
+        real :: col(inp%nvar_bcl,b%nglx,b%ngly)
+        real :: w, wsum, theta, st, qs, ts, psi
+        integer :: k, n, m, iq, jq, iv
+        logical :: need
+
+        do k = 1, inp%nlayers
+            thr(k) = (gravity/alpha(k))*inp%dry_cutoff
+            do m = 1, b%ngly
+                do n = 1, b%nglx
+                    qe(:,n,m,k) = q(:,G%intma(n,m,1,e),k)
+                end do
+            end do
+        end do
+        istat = 2
+        if (any(qe /= qe)) return
+        st = sum(thr)
+
+        ! Anything below its film?
+        need = .false.
+        do k = 1, inp%nlayers
+            if (minval(qe(1,:,:,k)) < thr(k)*(1.0 - 1.0e-10)) need = .true.
+            if (.not. need) then
+                do jq = 1, b%nqy
+                    do iq = 1, b%nqx
+                        qs = 0.0
+                        do m = 1, b%ngly
+                            do n = 1, b%nglx
+                                qs = qs + b%psiqx(n,iq)*b%psiqy(m,jq)*qe(1,n,m,k)
+                            end do
+                        end do
+                        if (qs < thr(k)*(1.0 - 1.0e-10)) need = .true.
+                    end do
+                end do
+            end if
+        end do
+        if (.not. need) then
+            istat = 0
+            return
+        end if
+
+        ! Element means and column
+        wsum = 0.0; qm = 0.0
+        do m = 1, b%ngly
+            do n = 1, b%nglx
+                w = mt%jac(n,m,1,e); wsum = wsum + w
+                qm = qm + w*qe(:,n,m,:)
+                do iv = 1, inp%nvar_bcl
+                    col(iv,n,m) = sum(qe(iv,n,m,:))
+                end do
+            end do
+        end do
+        qm = qm/wsum
+        if (minval(col(1,:,:)) <= st) return
+        do iv = 1, inp%nvar_bcl
+            cm(iv) = sum(qm(iv,:))
+        end do
+        r = max(qm(1,:) - thr, 0.0)
+        if (sum(r) <= 0.0) return
+        r = r/sum(r)
+
+        ! Targets
+        do k = 1, inp%nlayers
+            te(1,:,:,k) = thr(k) + r(k)*(col(1,:,:) - st)
+            do iv = 2, inp%nvar_bcl
+                te(iv,:,:,k) = r(k)*col(iv,:,:) + (qm(iv,k) - r(k)*cm(iv))
+            end do
+        end do
+
+        ! Largest theta that keeps every layer above its film at nodes and quadrature points
+        theta = 1.0
+        do k = 1, inp%nlayers
+            do m = 1, b%ngly
+                do n = 1, b%nglx
+                    if (qe(1,n,m,k) < thr(k)) theta = min(theta, max(te(1,n,m,k) - thr(k), 0.0)/(te(1,n,m,k) - qe(1,n,m,k)))
+                end do
+            end do
+            do jq = 1, b%nqy
+                do iq = 1, b%nqx
+                    qs = 0.0; ts = 0.0
+                    do m = 1, b%ngly
+                        do n = 1, b%nglx
+                            psi = b%psiqx(n,iq)*b%psiqy(m,jq)
+                            qs = qs + psi*qe(1,n,m,k)
+                            ts = ts + psi*te(1,n,m,k)
+                        end do
+                    end do
+                    if (qs < thr(k) .and. ts > qs) theta = min(theta, max(ts - thr(k), 0.0)/(ts - qs))
+                end do
+            end do
+        end do
+        theta = theta*(1.0 - 8.0*epsilon(1.0))
+
+        do k = 1, inp%nlayers
+            do m = 1, b%ngly
+                do n = 1, b%nglx
+                    q(:,G%intma(n,m,1,e),k) = te(:,n,m,k) + theta*(qe(:,n,m,k) - te(:,n,m,k))
+                end do
+            end do
+        end do
+        istat = 1
+    end subroutine poslim_joint
 
     !------------------------------------------------------------------!
     ! Classify each element per layer:

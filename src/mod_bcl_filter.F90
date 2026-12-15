@@ -29,13 +29,6 @@
 !> filter_s0 - filter_kappa, 1 above filter_s0 + filter_kappa and a sine ramp
 !> in between. eps_e is the same for every layer and the barotropic state, so
 !> the conservation and consistency properties above are kept.
-!>
-!> filter_bcl_only = .true. filters only the baroclinic layer momenta
-!> m_k - dp_k ub, ub = (barotropic momentum)/pb, and leaves dp_k, pb and the
-!> barotropic momentum unchanged. sum_k (m_k - dp_k ub) = 0, so the layer sum
-!> is kept. Only elements where every layer is above h_cutoff1 at every node
-!> are filtered (no momentum spread onto thin-film nodes). The sensor uses
-!> the barotropic momenta (largest s_e over the components).
 !-----------------------------------------------------------------------
 module mod_bcl_filter
 
@@ -56,15 +49,12 @@ module mod_bcl_filter
     real, allocatable :: qb_wk(:,:)       ! filtered barotropic state (work)
     real, allocatable :: vinv(:,:)        ! GLL nodal -> orthonormal Legendre coefficients (1D)
     real, allocatable :: eps_e(:)         ! per-element filter weight from the sensor (nelem)
-    real, allocatable :: dp_wet(:)        ! filter_bcl_only: layer wet threshold (g/alpha_k)*h_cutoff1 (nlayers)
     integer :: n_active = 0               ! elements with eps_e > 0 in the last application (this rank)
     real    :: s_max = -huge(1.0)         ! largest sensor value in the last application (this rank)
 
 contains
 
-    subroutine bcl_filter_init(G, b, inp, mt, alpha, q_df, qb_df)
-
-        use mod_constants, only: gravity
+    subroutine bcl_filter_init(G, b, inp, mt, q_df, qb_df)
 
         implicit none
 
@@ -72,7 +62,6 @@ contains
         type(basis),   intent(in) :: b
         type(input),   intent(in) :: inp
         type(metrics), intent(in) :: mt
-        real, intent(in) :: alpha(inp%nlayers)
         real, intent(in) :: q_df(inp%nvar_bcl, G%npoin, inp%nlayers)
         real, intent(in) :: qb_df(inp%nvar_btp, G%npoin)
 
@@ -130,10 +119,7 @@ contains
         end do
         eps_e = 1.0
 
-        allocate(dp_wet(inp%nlayers))
-        dp_wet = (gravity / alpha) * inp%h_cutoff1
-
-        !$acc enter data copyin(b%fx, b%fy, jac_n, q_ref, qb_ref, vinv, eps_e, dp_wet) create(q_wk, qb_wk)
+        !$acc enter data copyin(b%fx, b%fy, jac_n, q_ref, qb_ref, vinv, eps_e) create(q_wk, qb_wk)
 
     end subroutine bcl_filter_init
 
@@ -150,8 +136,6 @@ contains
 
         integer :: e, i, j, l, m, k, iv, I1, Ilm, nelem_l, ngl_l, nlayers_l, nvb_l, nvt_l, npoin_l
         integer :: n_act
-        logical :: bcl_only, wet, sensor_l
-        real    :: ub_l, ub_n
         real :: s, fij, cij, dij, etop, eall, se, smax, s0, kap, ep
         real, parameter :: pi = 3.14159265358979323846
 
@@ -161,67 +145,13 @@ contains
         nvb_l     = inp%nvar_bcl
         nvt_l     = inp%nvar_btp
         npoin_l   = G%npoin
-        bcl_only  = inp%filter_bcl_only
-        sensor_l  = inp%filter_sensor
 
         ! Sensor: per-element weight eps_e from the top-mode energy of the
         ! filtered quantity (q - q_ref) relative to the total energy of the full
         ! thickness q. With filter_ref = 'initial' the fixed topography imprint
         ! is thus excluded from the top modes, while the normalisation (set by
         ! the mean thickness) and hence filter_s0 are the same for both options.
-        if (inp%filter_sensor .and. bcl_only) then
-            ! Momentum sensor: top-mode energy of the barotropic momenta
-            ! (3:nvt) relative to their total energy, largest component.
-            s0  = inp%filter_s0
-            kap = inp%filter_kappa
-            n_act = 0
-            smax  = -huge(1.0)
-            !$acc parallel loop default(present) gang vector present(G%intma, vinv, qb_df, qb_ref, eps_e) &
-            !$acc   private(se, etop, eall, cij, dij, Ilm, i, j, l, m, iv, ep)                              &
-            !$acc   firstprivate(nvt_l, ngl_l, s0, kap)                                                    &
-            !$acc   reduction(+:n_act) reduction(max:smax)
-            do e = 1, nelem_l
-                se = -huge(1.0)
-                !$acc loop seq
-                do iv = 3, nvt_l
-                    etop = 0.0
-                    eall = 0.0
-                    !$acc loop seq
-                    do j = 1, ngl_l
-                        !$acc loop seq
-                        do i = 1, ngl_l
-                            cij = 0.0
-                            dij = 0.0
-                            !$acc loop seq
-                            do m = 1, ngl_l
-                                !$acc loop seq
-                                do l = 1, ngl_l
-                                    Ilm = G%intma(l,m,1,e)
-                                    cij = cij + vinv(i,l)*vinv(j,m)*qb_df(iv,Ilm)
-                                    dij = dij + vinv(i,l)*vinv(j,m)*(qb_df(iv,Ilm) - qb_ref(iv,Ilm))
-                                end do
-                            end do
-                            eall = eall + cij*cij
-                            if (max(i,j) == ngl_l) etop = etop + dij*dij
-                        end do
-                    end do
-                    if (eall > 0.0 .and. etop > 0.0) se = max(se, log10(etop/eall))
-                end do
-                if (se <= s0 - kap) then
-                    ep = 0.0
-                else if (se >= s0 + kap) then
-                    ep = 1.0
-                else
-                    ep = 0.5*(1.0 + sin(0.5*pi*(se - s0)/kap))
-                end if
-                eps_e(e) = ep
-                if (ep > 0.0) n_act = n_act + 1
-                smax = max(smax, se)
-            end do
-            !$acc end parallel loop
-            n_active = n_act
-            s_max    = smax
-        else if (inp%filter_sensor) then
+        if (inp%filter_sensor) then
             s0  = inp%filter_s0
             kap = inp%filter_kappa
             n_act = 0
@@ -273,126 +203,36 @@ contains
             s_max    = smax
         end if
 
-        if (bcl_only) then
-            ! Wet mask: filter only elements where every layer is above
-            ! h_cutoff1 at every node (eps_e = 1 there without the sensor).
-            n_act = 0
-            !$acc parallel loop default(present) gang vector present(G%intma, q_df, dp_wet, eps_e) &
-            !$acc   private(wet, i, j, k) firstprivate(nlayers_l, ngl_l, sensor_l) reduction(+:n_act)
-            do e = 1, nelem_l
-                wet = .true.
-                !$acc loop seq
-                do k = 1, nlayers_l
-                    !$acc loop seq
-                    do j = 1, ngl_l
-                        !$acc loop seq
-                        do i = 1, ngl_l
-                            if (q_df(1,G%intma(i,j,1,e),k) <= dp_wet(k)) wet = .false.
-                        end do
-                    end do
-                end do
-                if (.not. wet) then
-                    eps_e(e) = 0.0
-                else if (.not. sensor_l) then
-                    eps_e(e) = 1.0
-                end if
-                if (eps_e(e) > 0.0) n_act = n_act + 1
-            end do
-            !$acc end parallel loop
-            n_active = n_act   ! filtered elements after the wet mask
-
-            ! Pass 1 (baroclinic): q_wk = q + eps_e (F[J m'] / J - m') for the
-            ! layer momenta, m' = m_k - dp_k ub, ub = qb(iv+1)/pb; dp_k and the
-            ! barotropic state are copied.
-            !$acc parallel loop async(1) default(present) gang vector collapse(3)          &
-            !$acc   present(G%intma, b%fx, b%fy, jac_n, q_wk, qb_wk, q_df, qb_df, eps_e)  &
-            !$acc   private(I1, Ilm, s, fij, k, iv, l, m, ep, ub_l, ub_n)                  &
-            !$acc   firstprivate(nlayers_l, nvb_l, nvt_l, ngl_l)
-            do e = 1, nelem_l
-                do j = 1, ngl_l
-                    do i = 1, ngl_l
-                        I1 = G%intma(i,j,1,e)
-                        ep = eps_e(e)
-                        !$acc loop seq
-                        do iv = 1, nvt_l
-                            qb_wk(iv,I1) = qb_df(iv,I1)
-                        end do
-                        !$acc loop seq
-                        do k = 1, nlayers_l
-                            q_wk(1,I1,k) = q_df(1,I1,k)
-                            !$acc loop seq
-                            do iv = 2, nvb_l
-                                if (ep <= 0.0) then
-                                    q_wk(iv,I1,k) = q_df(iv,I1,k)
-                                    cycle
-                                end if
-                                s = 0.0
-                                !$acc loop seq
-                                do m = 1, ngl_l
-                                    !$acc loop seq
-                                    do l = 1, ngl_l
-                                        Ilm = G%intma(l,m,1,e)
-                                        fij = b%fx(i,l)*b%fy(j,m)
-                                        ub_l = qb_df(iv+1,Ilm) / qb_df(1,Ilm)
-                                        s = s + fij*jac_n(Ilm)*(q_df(iv,Ilm,k) - q_df(1,Ilm,k)*ub_l)
-                                    end do
-                                end do
-                                ub_n = qb_df(iv+1,I1) / qb_df(1,I1)
-                                q_wk(iv,I1,k) = q_df(iv,I1,k) + ep*(s/jac_n(I1) - (q_df(iv,I1,k) - q_df(1,I1,k)*ub_n))
-                            end do
-                        end do
-                    end do
-                end do
-            end do
-            !$acc end parallel loop
-        else
-            ! Pass 1: filtered values into the work arrays (input left intact),
-            ! blended with the unfiltered state by the element weight eps_e
-            ! (eps_e = 1 everywhere without the sensor).
-            !$acc parallel loop async(1) default(present) gang vector collapse(3)                       &
-            !$acc   present(G%intma, b%fx, b%fy, jac_n, q_ref, qb_ref, q_wk, qb_wk, q_df, qb_df, eps_e) &
-            !$acc   private(I1, Ilm, s, fij, k, iv, l, m, ep)                                           &
-            !$acc   firstprivate(nlayers_l, nvb_l, nvt_l, ngl_l)
-            do e = 1, nelem_l
-                do j = 1, ngl_l
-                    do i = 1, ngl_l
-                        I1 = G%intma(i,j,1,e)
-                        ep = eps_e(e)
-                        if (ep <= 0.0) then
-                            !$acc loop seq
-                            do k = 1, nlayers_l
-                                !$acc loop seq
-                                do iv = 1, nvb_l
-                                    q_wk(iv,I1,k) = q_df(iv,I1,k)
-                                end do
-                            end do
-                            !$acc loop seq
-                            do iv = 1, nvt_l
-                                qb_wk(iv,I1) = qb_df(iv,I1)
-                            end do
-                            cycle
-                        end if
+        ! Pass 1: filtered values into the work arrays (input left intact),
+        ! blended with the unfiltered state by the element weight eps_e
+        ! (eps_e = 1 everywhere without the sensor).
+        !$acc parallel loop async(1) default(present) gang vector collapse(3)                       &
+        !$acc   present(G%intma, b%fx, b%fy, jac_n, q_ref, qb_ref, q_wk, qb_wk, q_df, qb_df, eps_e) &
+        !$acc   private(I1, Ilm, s, fij, k, iv, l, m, ep)                                           &
+        !$acc   firstprivate(nlayers_l, nvb_l, nvt_l, ngl_l)
+        do e = 1, nelem_l
+            do j = 1, ngl_l
+                do i = 1, ngl_l
+                    I1 = G%intma(i,j,1,e)
+                    ep = eps_e(e)
+                    if (ep <= 0.0) then
                         !$acc loop seq
                         do k = 1, nlayers_l
                             !$acc loop seq
                             do iv = 1, nvb_l
-                                s = 0.0
-                                !$acc loop seq
-                                do m = 1, ngl_l
-                                    !$acc loop seq
-                                    do l = 1, ngl_l
-                                        Ilm = G%intma(l,m,1,e)
-                                        fij = b%fx(i,l)*b%fy(j,m)
-                                        s = s + fij*jac_n(Ilm)*(q_df(iv,Ilm,k) - q_ref(iv,Ilm,k))
-                                    end do
-                                end do
-                                q_wk(iv,I1,k) = q_df(iv,I1,k) + ep*(q_ref(iv,I1,k) + s/jac_n(I1) - q_df(iv,I1,k))
+                                q_wk(iv,I1,k) = q_df(iv,I1,k)
                             end do
                         end do
-                        ! Barotropic: pb (1) and momenta (3:nvt); pb' (2) is rebuilt below.
                         !$acc loop seq
                         do iv = 1, nvt_l
-                            if (iv == 2) cycle
+                            qb_wk(iv,I1) = qb_df(iv,I1)
+                        end do
+                        cycle
+                    end if
+                    !$acc loop seq
+                    do k = 1, nlayers_l
+                        !$acc loop seq
+                        do iv = 1, nvb_l
                             s = 0.0
                             !$acc loop seq
                             do m = 1, ngl_l
@@ -400,16 +240,32 @@ contains
                                 do l = 1, ngl_l
                                     Ilm = G%intma(l,m,1,e)
                                     fij = b%fx(i,l)*b%fy(j,m)
-                                    s = s + fij*jac_n(Ilm)*(qb_df(iv,Ilm) - qb_ref(iv,Ilm))
+                                    s = s + fij*jac_n(Ilm)*(q_df(iv,Ilm,k) - q_ref(iv,Ilm,k))
                                 end do
                             end do
-                            qb_wk(iv,I1) = qb_df(iv,I1) + ep*(qb_ref(iv,I1) + s/jac_n(I1) - qb_df(iv,I1))
+                            q_wk(iv,I1,k) = q_df(iv,I1,k) + ep*(q_ref(iv,I1,k) + s/jac_n(I1) - q_df(iv,I1,k))
                         end do
+                    end do
+                    ! Barotropic: pb (1) and momenta (3:nvt); pb' (2) is rebuilt below.
+                    !$acc loop seq
+                    do iv = 1, nvt_l
+                        if (iv == 2) cycle
+                        s = 0.0
+                        !$acc loop seq
+                        do m = 1, ngl_l
+                            !$acc loop seq
+                            do l = 1, ngl_l
+                                Ilm = G%intma(l,m,1,e)
+                                fij = b%fx(i,l)*b%fy(j,m)
+                                s = s + fij*jac_n(Ilm)*(qb_df(iv,Ilm) - qb_ref(iv,Ilm))
+                            end do
+                        end do
+                        qb_wk(iv,I1) = qb_df(iv,I1) + ep*(qb_ref(iv,I1) + s/jac_n(I1) - qb_df(iv,I1))
                     end do
                 end do
             end do
-            !$acc end parallel loop
-        end if
+        end do
+        !$acc end parallel loop
 
         ! Pass 2: copy back; pb' = pb - pbprime keeps the barotropic state consistent.
         !$acc parallel loop async(1) default(present) gang vector present(q_wk, qb_wk, q_df, qb_df, pbprime_df) &

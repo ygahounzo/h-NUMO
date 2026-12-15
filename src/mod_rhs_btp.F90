@@ -10,6 +10,9 @@ contains
       rhs_btp, qb_df, qprime_df)
       !===========================================================================
       !  Top-level barotropic RHS driver.
+      !  The velocity is interpolated to the quadrature points and the mass flux is
+      !  pb_q u_q, so the pressure and mass-flux work cancel over a sloping bottom
+      !  (interpolating pb u instead makes a gravity wave grow over steep slopes).
       !===========================================================================
       use mod_grid,             only: grid
       use mod_input,            only: input
@@ -152,19 +155,19 @@ contains
             wq = tsp%wjac(Iq)
 
             ! Barotropic state at the point
-            dp = 0.0;  dpp = 0.0;  udp = 0.0;  vdp = 0.0
+            dp = 0.0;  dpp = 0.0;  ub = 0.0;  vb = 0.0
             !$acc loop seq
             do ip = 1, npts_l
                I = tsp%indexq(ip, Iq)
                hi = tsp%psih(ip, Iq)
                dp  = dp  + hi * qb_df(1, I)
                dpp = dpp + hi * qb_df(2, I)
-               udp = udp + hi * qb_df(3, I)
-               vdp = vdp + hi * qb_df(4, I)
+               ub  = ub  + hi * qb_df(3, I) / qb_df(1, I)
+               vb  = vb  + hi * qb_df(4, I) / qb_df(1, I)
             end do
 
-            ub = udp / dp
-            vb = vdp / dp
+            udp = dp * ub
+            vdp = dp * vb
 
             ! Layer coefficients of this sub-cycle
             Hq      = btp%bcl_H(Iq)
@@ -297,7 +300,7 @@ contains
       real, dimension(inp%nvar_btp-1,G%npoin), intent(out) :: rhs_btp
 
       real :: sc_x, sc_y, sc_z, Hq, qu, quv, qvu, qv, quz, qvz, qwu, qwv, qw, H_b
-      real :: wq, hi, tb_u, tb_v, tb_w, ope, ope2
+      real :: wq, hi, hp, tb_u, tb_v, tb_w, ope, ope2
       real :: dp, dpp, udp, vdp, wdp, ub, vb, wb, ubot, vbot, wbot, spd, pbq
       real :: pp_k, up_k, vp_k, wp_k
       real :: sum_up2, sum_uv, sum_vu, sum_vp2, sum_uw, sum_vw, sum_ww, sum_wu, sum_wv
@@ -347,27 +350,28 @@ contains
       ! Kernel A0: interpolate qb_df along xi
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
       !$acc   firstprivate(nelem_l, nglx_l, ngly_l, nqx_l, has_w)                    &
-      !$acc   private(Iq0, I, n, k, hi, dp, dpp, udp, vdp, wdp)
+      !$acc   private(Iq0, I, n, k, hi, hp, dp, dpp, ub, vb, wb)
       do ie = 1, nelem_l
          do m = 1, ngly_l
             do iqx = 1, nqx_l
-               dp = 0.0;  dpp = 0.0;  udp = 0.0;  vdp = 0.0;  wdp = 0.0
+               dp = 0.0;  dpp = 0.0;  ub = 0.0;  vb = 0.0;  wb = 0.0
                !$acc loop seq
                do n = 1, nglx_l
                   I   = G%intma(n, m, 1, ie)
                   hi  = b%psiqx(n, iqx)
+                  hp  = hi / qb_df(1, I)
                   dp  = dp  + hi * qb_df(1, I)
                   dpp = dpp + hi * qb_df(2, I)
-                  udp = udp + hi * qb_df(3, I)
-                  vdp = vdp + hi * qb_df(4, I)
-                  if (has_w) wdp = wdp + hi * qb_df(5, I)
+                  ub  = ub  + hp * qb_df(3, I)
+                  vb  = vb  + hp * qb_df(4, I)
+                  if (has_w) wb = wb + hp * qb_df(5, I)
                end do
                k = iqx + (m - 1)*nqx_l + (ie - 1)*nqx_l*ngly_l
                btp%qb_T(k, 1) = dp
                btp%qb_T(k, 2) = dpp
-               btp%qb_T(k, 3) = udp
-               btp%qb_T(k, 4) = vdp
-               if (has_w) btp%qb_T(k, 5) = wdp
+               btp%qb_T(k, 3) = ub
+               btp%qb_T(k, 4) = vb
+               if (has_w) btp%qb_T(k, 5) = wb
             end do
          end do
       end do
@@ -392,7 +396,7 @@ contains
 
             Iq  = G%intma_dg_quad(iqx, iqy, 1, ie)
 
-            dp = 0.0;  dpp = 0.0;  udp = 0.0;  vdp = 0.0;  wdp = 0.0
+            dp = 0.0;  dpp = 0.0;  ub = 0.0;  vb = 0.0;  wb = 0.0
 
             ! Barotropic state: eta pass of the interpolation
             k0 = iqx + (ie - 1)*nqx_l*ngly_l
@@ -402,10 +406,11 @@ contains
                hi  = b%psiqy(m, iqy)
                dp  = dp  + hi * btp%qb_T(k, 1)
                dpp = dpp + hi * btp%qb_T(k, 2)
-               udp = udp + hi * btp%qb_T(k, 3)
-               vdp = vdp + hi * btp%qb_T(k, 4)
-               if (has_w) wdp = wdp + hi * btp%qb_T(k, 5)
+               ub  = ub  + hi * btp%qb_T(k, 3)
+               vb  = vb  + hi * btp%qb_T(k, 4)
+               if (has_w) wb = wb + hi * btp%qb_T(k, 5)
             end do
+            udp = dp * ub;  vdp = dp * vb;  wdp = dp * wb
 
             ! Layer coefficients of this sub-cycle
             H_b     = btp%bcl_H(Iq)
@@ -430,7 +435,6 @@ contains
             end if
 
             wq = tsp%wjac(Iq)
-            ub = udp / dp;  vb = vdp / dp;  wb = wdp / dp
 
             ! Coriolis vector f r_hat ((0,0,f) on Cartesian)
             cfx = init%coriolis_3d_quad(1, Iq)
@@ -676,10 +680,11 @@ contains
 
       do ie = 1, G%nelem
 
-         ! Nodal values
+         ! Nodal values: pb, pb', velocity
          do m = 1, b%ngly
             do n = 1, b%nglx
                V(:, n, m) = qb_df(1:nvb, G%intma(n, m, 1, ie))
+               V(3:nvb, n, m) = V(3:nvb, n, m) / V(1, n, m)
             end do
          end do
 
@@ -708,10 +713,11 @@ contains
 
                dp  = Qd(1, kq, lq)
                dpp = Qd(2, kq, lq)
-               udp = Qd(3, kq, lq)
-               vdp = Qd(4, kq, lq)
-               wdp = 0.0
-               if (has_w) wdp = Qd(5, kq, lq)
+               ub  = Qd(3, kq, lq)
+               vb  = Qd(4, kq, lq)
+               wb  = 0.0
+               if (has_w) wb = Qd(5, kq, lq)
+               udp = dp * ub;  vdp = dp * vb;  wdp = dp * wb
 
                ! Layer coefficients of this sub-cycle
                H_b     = btp%bcl_H(Iq)
@@ -736,7 +742,6 @@ contains
                end if
 
                wq = tsp%wjac(Iq)
-               ub = udp / dp;  vb = vdp / dp;  wb = wdp / dp
 
                ! Coriolis vector f r_hat ((0,0,f) on Cartesian)
                cfx = init%coriolis_3d_quad(1, Iq)
@@ -900,7 +905,7 @@ contains
       real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers),   intent(in)    :: qprime_df
 
       integer :: iface, iquad, ifq, ifn, el, er, I, n, k
-      real    :: wq, hi, nxl, nyl, nzl, un
+      real    :: wq, hi, hp, nxl, nyl, nzl, un
       real    :: pbl, pbr, clam, one_eta, one_eta2, half_clam, quarter_clam
       real    :: pU_L, pU_R, half_clam_dqb2, pbpert_edge
       real    :: qbl1, qbl2, qbl3, qbl4, qbl5, qbr1, qbr2, qbr3, qbr4, qbr5
@@ -942,7 +947,7 @@ contains
       !$acc   private(iface, iquad, el, er, I, n, k,                              &
       !$acc           qbl1, qbl2, qbl3, qbl4, qbl5, qbr1, qbr2, qbr3, qbr4, qbr5,  &
       !$acc           pbl, pbr,                                                    &
-      !$acc           nxl, nyl, nzl, wq, hi, un,                                   &
+      !$acc           nxl, nyl, nzl, wq, hi, hp, un,                               &
       !$acc           clam, one_eta, one_eta2, half_clam, quarter_clam,            &
       !$acc           pU_L, pU_R, half_clam_dqb2, pbpert_edge,                    &
       !$acc           c_minus, c_plus, ul, ur, vl, vr, wl, wr, opl, opr,          &
@@ -977,13 +982,16 @@ contains
             do n = 1, ngl_f
                hi = b%psiq(n, iquad)
                I  = mf%face_I(n,1,iface)
+               hp = hi / qb(1,I)
                qbl1 = qbl1 + hi * qb(1,I)
                qbl2 = qbl2 + hi * qb(2,I)
-               qbl3 = qbl3 + hi * qb(3,I)
-               qbl4 = qbl4 + hi * qb(4,I)
-               if (has_w) qbl5 = qbl5 + hi * qb(5,I)
+               qbl3 = qbl3 + hp * qb(3,I)
+               qbl4 = qbl4 + hp * qb(4,I)
+               if (has_w) qbl5 = qbl5 + hp * qb(5,I)
                pbl    = pbl    + hi * init%pbprime_df(I)
             end do
+
+            qbl3 = qbl1 * qbl3;  qbl4 = qbl1 * qbl4;  qbl5 = qbl1 * qbl5
 
             ! Right state or boundary condition
             if (er > 0) then
@@ -993,13 +1001,15 @@ contains
                do n = 1, ngl_f
                   hi = b%psiq(n, iquad)
                   I  = mf%face_I(n,2,iface)
+                  hp = hi / qb(1,I)
                   qbr1 = qbr1 + hi * qb(1,I)
                   qbr2 = qbr2 + hi * qb(2,I)
-                  qbr3 = qbr3 + hi * qb(3,I)
-                  qbr4 = qbr4 + hi * qb(4,I)
-                  if (has_w) qbr5 = qbr5 + hi * qb(5,I)
+                  qbr3 = qbr3 + hp * qb(3,I)
+                  qbr4 = qbr4 + hp * qb(4,I)
+                  if (has_w) qbr5 = qbr5 + hp * qb(5,I)
                   pbr    = pbr    + hi * init%pbprime_df(I)
                end do
+               qbr3 = qbr1 * qbr3;  qbr4 = qbr1 * qbr4;  qbr5 = qbr1 * qbr5
             else
                qbr1 = qbl1;  qbr2 = qbl2
                qbr3 = qbl3;  qbr4 = qbl4;  qbr5 = qbl5
@@ -1296,7 +1306,7 @@ contains
       real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers),   intent(in)    :: qprime_df
 
       integer :: iface, iquad, el, er, il, jl, kl, ir, jr, kr, I, n, k
-      real    :: wq, hi, nxl, nyl, nzl, un
+      real    :: wq, hi, hp, nxl, nyl, nzl, un
       real    :: pbl, pbr, clam, one_eta, one_eta2, half_clam, quarter_clam
       real    :: pU_L, pU_R, half_clam_dqb2, pbpert_edge
       real    :: qbl(5), qbr(5)
@@ -1337,7 +1347,7 @@ contains
       !$acc   private(el, er, il, jl, kl, ir, jr, kr, I, n, k,                    &
       !$acc           I_l, I_r, hi_c,                                              &
       !$acc           qbl, qbr, pbl, pbr,                                          &
-      !$acc           nxl, nyl, nzl, wq, hi, un,                                   &
+      !$acc           nxl, nyl, nzl, wq, hi, hp, un,                               &
       !$acc           clam, one_eta, one_eta2, half_clam, quarter_clam,            &
       !$acc           pU_L, pU_R, half_clam_dqb2, pbpert_edge,                    &
       !$acc           c_minus, c_plus, ul, ur, vl, vr, wl, wr, opl, opr,          &
@@ -1396,13 +1406,16 @@ contains
             do n = 1, ngl_f
                hi = hi_c(n)
                I  = I_l(n)
+               hp = hi / qb(1,I)
                qbl(1) = qbl(1) + hi * qb(1,I)
                qbl(2) = qbl(2) + hi * qb(2,I)
-               qbl(3) = qbl(3) + hi * qb(3,I)
-               qbl(4) = qbl(4) + hi * qb(4,I)
-               if (has_w) qbl(5) = qbl(5) + hi * qb(5,I)
+               qbl(3) = qbl(3) + hp * qb(3,I)
+               qbl(4) = qbl(4) + hp * qb(4,I)
+               if (has_w) qbl(5) = qbl(5) + hp * qb(5,I)
                pbl    = pbl    + hi * init%pbprime_df(I)
             end do
+
+            qbl(3) = qbl(1) * qbl(3);  qbl(4) = qbl(1) * qbl(4);  qbl(5) = qbl(1) * qbl(5)
 
             ! Right state or boundary condition
             if (er > 0) then
@@ -1412,13 +1425,15 @@ contains
                do n = 1, ngl_f
                   hi = hi_c(n)
                   I  = I_r(n)
+                  hp = hi / qb(1,I)
                   qbr(1) = qbr(1) + hi * qb(1,I)
                   qbr(2) = qbr(2) + hi * qb(2,I)
-                  qbr(3) = qbr(3) + hi * qb(3,I)
-                  qbr(4) = qbr(4) + hi * qb(4,I)
-                  if (has_w) qbr(5) = qbr(5) + hi * qb(5,I)
+                  qbr(3) = qbr(3) + hp * qb(3,I)
+                  qbr(4) = qbr(4) + hp * qb(4,I)
+                  if (has_w) qbr(5) = qbr(5) + hp * qb(5,I)
                   pbr    = pbr    + hi * init%pbprime_df(I)
                end do
+               qbr(3) = qbr(1) * qbr(3);  qbr(4) = qbr(1) * qbr(4);  qbr(5) = qbr(1) * qbr(5)
             else
                qbr(1) = qbl(1);  qbr(2) = qbl(2)
                qbr(3) = qbl(3);  qbr(4) = qbl(4);  qbr(5) = qbl(5)

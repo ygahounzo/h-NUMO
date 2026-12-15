@@ -40,7 +40,6 @@ module mod_input
       character(len=4)   :: filter_weight_type
       character(len=7)   :: filter_ref
       logical       :: filter_sensor
-      logical       :: filter_bcl_only
       real(kind=r8) :: filter_s0, filter_kappa
       character(len=150) :: fname_root
       character(len=5)   :: out_type
@@ -65,6 +64,7 @@ module mod_input
       integer       :: botfr
       real(kind=r8) :: kv_bbl_mlswe   ! bottom-boundary-layer viscosity (m2/s); 0: off
       real(kind=r8) :: hbbl_mlswe     ! bottom-boundary-layer thickness (m): bottom stress and kv_bbl_mlswe
+      real(kind=r8) :: hwind_mlswe    ! depth over which the wind stress is spread (m)
       integer       :: adjust_H_vertical_sum
       integer       :: adjust_bcl_mom_flux
       real(kind=r8) :: visc_mlswe
@@ -75,9 +75,6 @@ module mod_input
       real(kind=r8) :: bcl_diss_fac  ! internal-wave LLF penalty on the layer fluxes (0 = off, 1 = full)
       real(kind=r8) :: c_APE
       real(kind=r8) :: h_cutoff1, h_cutoff2
-      logical       :: lbcl_diss_thin ! internal-wave penalty off where a layer is thinner than h_cutoff1
-      logical       :: lbot_thin_still ! thin bottom layer: velocity ramps to rest, no btp correction below h_cutoff1
-      logical       :: lbot_one_sided_corr ! btp correction share and penalty of the bottom-layer flux into a thin element go to the layers above
 
       !-----------------------------------------------------------------------
       ! Namelist Variables
@@ -266,7 +263,6 @@ module mod_input
       character     :: filter_basis_type*8 = 'modal', filter_weight_type*4 = 'erf'
       character     :: filter_ref*7 = 'none'
       logical       :: filter_sensor = .false.                 ! filter only elements flagged by the modal sensor
-      logical       :: filter_bcl_only = .false.               ! filter baroclinic layer momenta only (wet elements), sensor on btp momentum
       real(kind=r8) :: filter_s0 = -5.5, filter_kappa = 0.5   ! sensor threshold (log10) and ramp half-width
       character     :: fname_root*150, out_type*5, fname_initial*100
       character     :: restart_path*100
@@ -288,6 +284,7 @@ module mod_input
       integer :: botfr = 0
       real(kind=r8) :: kv_bbl_mlswe = 0.0
       real(kind=r8) :: hbbl_mlswe = 10.0
+      real(kind=r8) :: hwind_mlswe = 50.0
       integer :: adjust_H_vertical_sum = 2
       integer :: adjust_bcl_mom_flux = 1
       real(kind=r8) :: visc_mlswe = 0.0
@@ -298,9 +295,6 @@ module mod_input
       real(kind=r8) :: dry_cutoff = 1.0e-10
       real(kind=r8) :: bcl_diss_fac = 0.0_r8  ! internal-wave LLF penalty on the layer fluxes (0 = off, 1 = full)
       real(kind=r8) :: h_cutoff1 = 0.0, h_cutoff2 = 0.0
-      logical :: lbcl_diss_thin = .false.        ! bcl_diss_fac penalty off if a layer on either side is < h_cutoff1
-      logical :: lbot_thin_still = .false.       ! bottom layer below h_cutoff1 blends toward rest, not the layer above
-      logical :: lbot_one_sided_corr = .false.   ! btp correction share and penalty of the flux into a thin element go up
    
       !-----------------------------------------------------------------------
       ! Namelist Variables
@@ -472,7 +466,7 @@ module mod_input
          kstages, &
          kstages_bcl, &
          filter_mux, filter_muy, filter_muz, ifilter, &
-         filter_weight_type, filter_basis_type, filter_ref, filter_sensor, filter_bcl_only, filter_s0, filter_kappa, fname_root, out_type, lout_ascii, lout_asciimaya, format_vtk, nvtk_files, vtk_cell_type, &
+         filter_weight_type, filter_basis_type, filter_ref, filter_sensor, filter_s0, filter_kappa, fname_root, out_type, lout_ascii, lout_asciimaya, format_vtk, nvtk_files, vtk_cell_type, &
          write_mesh, &
          fname_initial, &
          restart_path, & 
@@ -488,12 +482,12 @@ module mod_input
          limit_threshold, &
          imass, &
          ad_mlswe, cd_mlswe, dt_btp,method_visc,&
-         visc_mlswe, max_shear_dz, adjust_H_vertical_sum, botfr, kv_bbl_mlswe, hbbl_mlswe, &
+         visc_mlswe, max_shear_dz, adjust_H_vertical_sum, botfr, kv_bbl_mlswe, hbbl_mlswe, hwind_mlswe, &
          dg_integ_exact, dump_data, lcheck_conserved, ienergy_runtime, adjust_bcl_mom_flux, &
          f0, beta, dry_cutoff, bcl_diss_fac, c_APE, h_cutoff1, h_cutoff2, &
          bcl_time_method, rk_bcl_FS, rho_layers, double_gyre_tau0, double_gyre_delta_int, double_gyre_h_film, double_gyre_h_edge, &
          C_smag, lwrite_vorticity, lgpu_kernels, lradial_sphere_normal, btp_collocation, &
-         lbtp_visc_held, lbcl_diss_thin, lbot_thin_still, lbot_one_sided_corr
+         lbtp_visc_held
  
      namelist /gridnl/ nelx, nely, nelz, nopx, nopy, nopz, xdims, ydims, ztop, zbottom, &
          geometry_type, &
@@ -653,7 +647,6 @@ module mod_input
       inp%filter_weight_type             = filter_weight_type
       inp%filter_ref                     = filter_ref
       inp%filter_sensor                  = filter_sensor
-      inp%filter_bcl_only                = filter_bcl_only
       inp%filter_s0                      = filter_s0
       inp%filter_kappa                   = filter_kappa
       inp%fname_root                     = fname_root
@@ -678,6 +671,8 @@ module mod_input
       inp%botfr                          = botfr
       inp%kv_bbl_mlswe                   = kv_bbl_mlswe
       inp%hbbl_mlswe                     = hbbl_mlswe
+      if (.not. (hwind_mlswe > 0.0)) error stop "hwind_mlswe must be > 0 (m)"
+      inp%hwind_mlswe                    = hwind_mlswe
       inp%adjust_H_vertical_sum          = adjust_H_vertical_sum
       inp%adjust_bcl_mom_flux            = adjust_bcl_mom_flux
       inp%visc_mlswe                     = visc_mlswe
@@ -794,9 +789,6 @@ module mod_input
       inp%lradial_sphere_normal          = lradial_sphere_normal
       inp%btp_collocation                = btp_collocation
       inp%lbtp_visc_held                 = lbtp_visc_held
-      inp%lbcl_diss_thin                 = lbcl_diss_thin
-      inp%lbot_thin_still                = lbot_thin_still
-      inp%lbot_one_sided_corr            = lbot_one_sided_corr
       inp%lico_mesh_external             = lico_mesh_external
       if(lico_mesh_external.and.trim(geometry_type)/="sphere_ico") &
          error stop "lico_mesh_external requires sphere_ico"
@@ -846,11 +838,6 @@ module mod_input
       inp%rk_bcl_FS                      = rk_bcl_FS
       if (botfr < 0 .or. botfr > 3) error stop "botfr must be 0 (none), 1, 2 or 3"
       if (botfr /= 0 .and. .not. (hbbl_mlswe > 0.0)) error stop "botfr /= 0 needs hbbl_mlswe > 0 (m)"
-      if (lbcl_diss_thin .and. h_cutoff1 <= 0.0) error stop "lbcl_diss_thin needs h_cutoff1 > 0 (m)"
-      if (lbot_thin_still .and. h_cutoff1 <= 0.0) error stop "lbot_thin_still needs h_cutoff1 > 0 (m)"
-      if (lbot_thin_still .and. inp%lgpu_kernels) error stop "lbot_thin_still requires CPU kernels"
-      if (lbot_one_sided_corr .and. h_cutoff1 <= 0.0) error stop "lbot_one_sided_corr needs h_cutoff1 > 0 (m)"
-      if (lbot_one_sided_corr .and. inp%lgpu_kernels) error stop "lbot_one_sided_corr requires CPU kernels"
 
       ! Coriolis in the baroclinic momentum: explicit in the volume RHS for the
       ! RK methods, semi-implicit nodal rotation for 2levels (ti_2levels_bcl).
