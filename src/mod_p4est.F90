@@ -62,6 +62,8 @@ module mod_p4est
   integer, dimension(:),    allocatable :: lev_list, plist, partition
   integer :: npartition
   integer, dimension(:),    allocatable :: refine_coarsen_elements
+  ! bed (zbot) of the initial conditions on the unrefined grid, for nc_depth_band
+  real,    dimension(:),    allocatable :: bed_ref
 
 
   ! 1-D interpolation/projection matrices:
@@ -504,15 +506,25 @@ contains
 
   subroutine set_refine_coarsen_flags(G, inp, b)
 
+    use mod_initial, only: mod_initial_bed
+
     implicit none
 
-    type(grid),  intent(in) :: G
-    type(input), intent(in) :: inp
-    type(basis), intent(in) :: b
+    type(grid),  intent(in)    :: G
+    type(input), intent(inout) :: inp
+    type(basis), intent(in)    :: b
 
     integer :: e, nr, r
 
     integer, save :: cr = 0
+
+    ! depth band: the bed of the initial conditions on the grid before refinement
+    if (allocated(bed_ref)) deallocate(bed_ref)
+    if (inp%nc_depth_band(2) > 0.0) then
+      if (.not. inp%is_mlswe) error stop 'nc_depth_band: only the multilayer (is_mlswe) model'
+      allocate(bed_ref(G%npoin))
+      call mod_initial_bed(inp, b, G, bed_ref)
+    end if
 
     !find elements to refine
     deallocate(refine_coarsen_elements)
@@ -545,7 +557,8 @@ contains
 
     real :: x(b%nglx, b%ngly, b%nglz), y(b%nglx, b%ngly, b%nglz), z(b%nglx, b%ngly, b%nglz)
 
-    real :: xmin, xmax, ymin, ymax, zmin, zmax
+    real :: xmin, xmax, ymin, ymax, zmin, zmax, dmin, dmax
+    logical :: inband
 
     integer :: i, j, k, ip, iref
 
@@ -589,6 +602,24 @@ contains
           iref = inp%max_mesh_lvl
         endif
       end if
+    end if
+
+    ! depth band (nc_depth_band): only elements whose bed depth range meets the band;
+    ! without a box (all limits 0) the band alone decides
+    if (allocated(bed_ref)) then
+      dmin = huge(1.0); dmax = -huge(1.0)
+      do k=1, b%nglz
+        do j=1, b%ngly
+          do i=1, b%nglx
+            ip = G%intma(i, j, k, e)
+            dmin = min(dmin, -bed_ref(ip)); dmax = max(dmax, -bed_ref(ip))
+          end do
+        end do
+      end do
+      inband = (dmax >= inp%nc_depth_band(1) .and. dmin <= inp%nc_depth_band(2))
+      if (all((/ inp%xlim_min, inp%xlim_max, inp%ylim_min, inp%ylim_max, &
+                 inp%zlim_min, inp%zlim_max /) == 0.0)) iref = max(1, inp%max_mesh_lvl)
+      if (.not. inband) iref = 0
     end if
 
     init_ref_crit = iref

@@ -321,6 +321,7 @@ contains
         if (AllocateStatus /= 0) stop "** Not Enough Memory - Mod_Grid **"
 
         G%EToNC       = 0
+        G%is_non_conforming = 0
         G%coord_cg    = 0.0
         G%sigma       = 0.0
         G%index2d     = 0

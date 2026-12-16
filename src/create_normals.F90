@@ -35,6 +35,7 @@ subroutine create_normals(nv,jac_face,face,nface, b, G)
     integer :: iface, i, j, k, ip, l, m
     integer :: ilocl, ilocr, iel, ier, ndim
     real :: ww, nx, ny, nz, nlen, xn, yn, zn, rnorm
+    logical :: lhalf
 
     !local arrays
     real, dimension(b%nglx,b%ngly,b%nglz) :: x, y, z
@@ -57,6 +58,15 @@ subroutine create_normals(nv,jac_face,face,nface, b, G)
         ilocr=face(6,iface)
         iel= face(7,iface)
         ier= face(8,iface)
+
+        ! Half face of a hanging face: normals and lengths from the child (right)
+        ! element, whose face is the half; the normal is reversed to point out of
+        ! the coarse (left) element.
+        lhalf = (G%is_non_conforming(iface) == 1)
+        if (lhalf) then
+            iel   = ier
+            ilocl = ilocr
+        end if
 
         if(iel.ne.0) then
         
@@ -233,6 +243,7 @@ subroutine create_normals(nv,jac_face,face,nface, b, G)
                         end do !m
                     end do !l
             end select
+            if (lhalf) nv(:,:,:,iface) = -nv(:,:,:,iface)
         end if
     end do !iface
 
@@ -258,7 +269,7 @@ subroutine create_imaplr(imapl,imapr,nv,jac_face,face,nface, b, G, lflip_mesh)
   
     integer nface, ngl_i, ngl_j, ngl_ij, plane_ij
     integer face(b%FACE_LEN,nface), imapl(3,b%ngl,b%ngl,nface), imapr(3,b%ngl,b%ngl,nface)
-    integer iface, ilocl, ilocr, i, j, k, ii, l, m, iel, ier, il, ir,ip
+    integer iface, ilocl, ilocr, i, j, k, ii, l, m, iel, ier, il, ir,ip, isort
     integer jmapl(3,b%ngl2), jmapr(3,b%ngl2),  orderl(b%ngl2), orderr(b%ngl2)
     real nodel(b%ngl2), noder(b%ngl2)
     real nv(3,b%ngl,b%ngl,nface),jac_face(b%ngl,b%ngl,nface)
@@ -411,9 +422,11 @@ subroutine create_imaplr(imapl,imapr,nv,jac_face,face,nface, b, G, lflip_mesh)
                 imapl(:,i,j,iface)=jmapl(:,il)
                 imapr(:,i,j,iface)=jmapr(:,ir)
          
-                !sort normals
-                l = (il - 1)/ngl_j + 1
-                m = mod(il - 1,ngl_j) + 1
+                !sort normals (half face: computed on the right element, in its order)
+                isort = il
+                if (G%is_non_conforming(iface) == 1) isort = ir
+                l = (isort - 1)/ngl_j + 1
+                m = mod(isort - 1,ngl_j) + 1
                 nvc(:,i,j)=nv(:,l,m,iface)
                 jac_facec(i,j)=jac_face(l,m,iface)
             end do
@@ -436,8 +449,8 @@ end subroutine create_imaplr
 !>@brief True when the right element of a local face runs along the
 !> shared edge in the opposite direction to the left element (possible
 !> on unstructured quad meshes; never on structured ones). Compares the
-!> coordinates of the first face node of each side with the left side's
-!> first and last nodes. Faces with a boundary or MPI neighbour: .false.
+!> directions (last - first face node) of the two sides.
+!> Faces with a boundary or MPI neighbour: .false.
 !----------------------------------------------------------------------!
 logical function face_is_flipped(ilocl, ilocr, iel, ier, face_type, b, G)
 
@@ -450,7 +463,7 @@ logical function face_is_flipped(ilocl, ilocr, iel, ier, face_type, b, G)
     type(grid), intent(in) :: G
     integer, intent(in) :: ilocl, ilocr, iel, ier, face_type
 
-    integer :: il1, jl1, iln, jln, ir1, jr1, irn, jrn, ipl1, ipln, ipr1
+    integer :: il1, jl1, iln, jln, ir1, jr1, irn, jrn, ipl1, ipln, ipr1, iprn
 
     face_is_flipped = .false.
     if (iel <= 0 .or. ier <= 0 .or. face_type == 21) return
@@ -460,8 +473,11 @@ logical function face_is_flipped(ilocl, ilocr, iel, ier, face_type, b, G)
     ipl1 = G%intma(il1, jl1, 1, iel)
     ipln = G%intma(iln, jln, 1, iel)
     ipr1 = G%intma(ir1, jr1, 1, ier)
-    face_is_flipped = sum((G%coord(:,ipr1) - G%coord(:,ipln))**2) < &
-                      sum((G%coord(:,ipr1) - G%coord(:,ipl1))**2)
+    iprn = G%intma(irn, jrn, 1, ier)
+    ! Edge directions of the two sides opposed. Also holds for a half face (a hanging
+    ! face's child side), whose end nodes are not the left side's.
+    face_is_flipped = sum((G%coord(:,iprn) - G%coord(:,ipr1)) * &
+                          (G%coord(:,ipln) - G%coord(:,ipl1))) < 0.0
 
 contains
 

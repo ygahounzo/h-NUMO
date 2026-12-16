@@ -27,6 +27,7 @@ subroutine create_normals_quad(nv_q,jac_faceq,face,nface,b,G)
     integer :: ilocl, ilocr, iel, ier, ndim
     real :: ww, nx, ny, nz, nlen, xn, yn, zn, rnorm
     integer :: rn, rm
+    logical :: lhalf
 
     !local arrays
     real, dimension(b%nglx,b%ngly,b%nglz) :: x, y, z
@@ -49,6 +50,15 @@ subroutine create_normals_quad(nv_q,jac_faceq,face,nface,b,G)
         ilocr=face(6,iface)
         iel= face(7,iface)
         ier= face(8,iface)
+
+        ! Half face of a hanging face: normals and lengths from the child (right)
+        ! element, whose face is the half; the normal is reversed to point out of
+        ! the coarse (left) element.
+        lhalf = (G%is_non_conforming(iface) == 1)
+        if (lhalf) then
+            iel   = ier
+            ilocl = ilocr
+        end if
 
         if(iel.ne.0) then
         
@@ -238,6 +248,7 @@ subroutine create_normals_quad(nv_q,jac_faceq,face,nface,b,G)
                         end do !m
                     end do !l
             end select
+            if (lhalf) nv_q(:,:,:,iface) = -nv_q(:,:,:,iface)
         end if
     end do !iface
 
@@ -265,7 +276,7 @@ subroutine create_imaplr_quad(imapl_q,imapr_q,nv_q,jac_faceq,face,nface,b,G,lfli
   
     integer nface, nq_i, nq_j, nq_ij, plane_ij
     integer face(b%FACE_LEN,nface), imapl_q(3,b%nq,b%nq,nface), imapr_q(3,b%nq,b%nq,nface)
-    integer iface, ilocl, ilocr, i, j, k, ii, l, m, iel, ier, il, ir,ip
+    integer iface, ilocl, ilocr, i, j, k, ii, l, m, iel, ier, il, ir,ip, isort
     integer jmapl_q(3,b%nq2), jmapr_q(3,b%nq2),  orderl(b%nq2), orderr(b%nq2)
     real nv_q(3,b%nq,b%nq,nface),jac_faceq(b%nq,b%nq,nface)
     real nvc_q(3,b%nq,b%nq), jac_facecq(b%nq,b%nq)
@@ -395,9 +406,11 @@ subroutine create_imaplr_quad(imapl_q,imapr_q,nv_q,jac_faceq,face,nface,b,G,lfli
                 imapl_q(:,i,j,iface)=jmapl_q(:,il)
                 imapr_q(:,i,j,iface)=jmapr_q(:,ir)
          
-                !sort normals
-                l = (il - 1)/nq_j + 1
-                m = mod(il - 1,nq_j) + 1
+                !sort normals (half face: computed on the right element, in its order)
+                isort = il
+                if (G%is_non_conforming(iface) == 1) isort = ir
+                l = (isort - 1)/nq_j + 1
+                m = mod(isort - 1,nq_j) + 1
                 nvc_q(:,i,j)=nv_q(:,l,m,iface)
                 jac_facecq(i,j)=jac_faceq(l,m,iface)
             end do

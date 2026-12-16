@@ -1207,6 +1207,11 @@ void P2N_FUN(fill_data)(int *nnop, double *xgl, int *nis_dg, int *iboundary,
   int is_dg = *nis_dg;
   int read_external = *read_external_grid_flg;
 
+  /* The boundary table is freed at the end of each call; a refined mesh built
+   * from the stored forest (non-conforming) comes through here again */
+  if (read_external && bc_data == NULL)
+    bc_data = p4est_bc_read_inp("EXTERNAL_MESH.inp");
+
   int is_restoring = *lrestoring_sponge;
 
   /* Create the ghost layer to learn about parallel neighbors. */
@@ -1865,6 +1870,7 @@ void P2N_FUN(fill_data)(int *nnop, double *xgl, int *nis_dg, int *iboundary,
     free(bc_data->bc_physical_type);
     free(bc_data->bc_to_vertex);
     free(bc_data);
+    bc_data = NULL;
   }
 
   // Following is for multirate only

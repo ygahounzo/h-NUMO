@@ -2303,7 +2303,7 @@ contains
       use mod_input,   only: input
       use mod_initial, only: initial
       use mod_metrics,         only: metrics
-      use mod_mpi_face_gather, only: mpi_nnode, mpi_node, mpi_gather
+      use mod_mpi_face_gather, only: mpi_nnode, mpi_node, mpi_gather_start, mpi_gather
 
       implicit none
 
@@ -2328,7 +2328,7 @@ contains
       if (nnode_l < 1) return
 
       !$acc parallel loop default(present) gang vector async(1)                       &
-      !$acc    present(mpi_node, mpi_gather, mpi_flux, rhs_btp, qb_df, mt%massinv,      &
+      !$acc    present(mpi_node, mpi_gather_start, mpi_gather, mpi_flux, rhs_btp, qb_df, mt%massinv, &
       !$acc            init%pbprime_df, init%kvector)                                  &
       !$acc    private(I, l, fi, iqf, kk, r1, r2, r3, r4, dm, unl, nx, ny, nz)          &
       !$acc    firstprivate(has_w, fuse_l, dtt_l, ngl_l)
@@ -2343,21 +2343,17 @@ contains
          r4 = 0.0
 
          !$acc loop seq
-         do l = 1, 2
+         do l = mpi_gather_start(n), mpi_gather_start(n+1) - 1
 
-            fi = mpi_gather(l, n)
+            fi = mpi_gather(l)
 
-            if (fi /= 0) then
+            iqf = mod(fi - 1, ngl_l) + 1
+            kk  = (fi - 1) / ngl_l + 1
 
-               iqf = mod(fi - 1, ngl_l) + 1
-               kk  = (fi - 1) / ngl_l + 1
-
-               r1 = r1 - mpi_flux(1,iqf,kk)
-               r2 = r2 - mpi_flux(2,iqf,kk)
-               r3 = r3 - mpi_flux(3,iqf,kk)
-               r4 = r4 - mpi_flux(4,iqf,kk)
-
-            end if
+            r1 = r1 - mpi_flux(1,iqf,kk)
+            r2 = r2 - mpi_flux(2,iqf,kk)
+            r3 = r3 - mpi_flux(3,iqf,kk)
+            r4 = r4 - mpi_flux(4,iqf,kk)
 
          end do
 

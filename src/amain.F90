@@ -115,7 +115,8 @@ subroutine initialize_fields(G, inp, b, par, mf, btp, bcl, init, tsp, mt, ref, m
 
   use mod_bc,              only: mod_bc_create
   use mod_mpi_communicator, only: mod_mpi_communicator_create, mpi_communicator
-  use mod_face,            only: mod_face_create, mod_face_create_boundary, face_CS
+  use mod_face,            only: mod_face_create, mod_face_create_boundary, face_CS, mod_face_split_hanging, &
+                                 mod_face_nc_mpi_setup, mod_face_snap_hanging
   use mod_grid,            only: grid
   use mod_initial,         only: mod_initial_create, initial
   use mod_input,           only: input
@@ -143,8 +144,17 @@ subroutine initialize_fields(G, inp, b, par, mf, btp, bcl, init, tsp, mt, ref, m
   type(mpi_communicator), intent(inout) :: mpic
 
   !-----Create FACE, METRICS, MASS Matrix-----!
+  ! Non-conforming mesh: each hanging face becomes two half faces
+  call mod_face_split_hanging(G, inp, b, par)
+
   ! Create Face Data Structures on Processor
   call mod_face_create(G, inp, b, mf)
+  ! Hanging faces: child face nodes onto the coarse face (curved meshes), rebuild the
+  ! face geometry, then halves and child geometry from the neighbour on rank boundaries
+  if (inp%is_mlswe) then
+     if (mod_face_snap_hanging(G, b, mf, par)) call mod_face_create(G, inp, b, mf)
+     call mod_face_nc_mpi_setup(G, b, mf, par)
+  end if
   if (irank == irank0) print *, "Faces Created"
 
   ! Create Metrics
@@ -169,7 +179,7 @@ subroutine initialize_fields(G, inp, b, par, mf, btp, bcl, init, tsp, mt, ref, m
    call mod_allocate_mlswe(inp, G, b, btp, bcl)
 
   !Create Initial Conditions
-  call mod_initial_create(inp, b, G, mf, init, mt)
+  call mod_initial_create(inp, b, G, mf, init, mt, par)
   if (irank == irank0) print *, "Initial Fields Created"
 
   ! Create Boundary Condtions

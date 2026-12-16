@@ -95,7 +95,7 @@ contains
                     pbprime_l = 0.0; pbprime_r = 0.0
 
                     do n = 1, b%ngl
-                        hi = b%psiq(n,iquad)
+                        hi = mf%psiq_face(n,iquad,mf%face_half(iface))
 
                         il = mf%imapl(1,n,1,iface)
                         jl = mf%imapl(2,n,1,iface)

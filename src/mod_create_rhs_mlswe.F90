@@ -1127,6 +1127,8 @@ contains
 
         implicit none
 
+        integer :: ih   ! half of the coarse face (hanging faces), 0 otherwise
+
         type(grid),    intent(in)    :: G
         type(input),   intent(in)    :: inp
         type(basis),   intent(in)    :: b
@@ -1168,7 +1170,8 @@ contains
         bd_factor = inp%bcl_diss_fac
         bd_dry    = inp%dry_cutoff
 
-        !$acc data present(G%face, G%face_type, G%intma,                                              &
+        !$acc data present(mf%face_half, mf%psiq_face,                                   &
+        !$acc              G%face, G%face_type, G%intma,                                              &
         !$acc              mf%imapl, mf%imapr, mf%normal_vector_q, mf%jac_faceq,                     &
         !$acc              b%psiq,                                                                     &
         !$acc              init%alpha_mlswe, init%zbot_face,                                          &
@@ -1178,7 +1181,7 @@ contains
         !$acc              qprime_df, rhs)
 
         !$acc parallel loop gang                                                                       &
-        !$acc   private(alpha_over_g, g_over_alpha,                                                   &
+        !$acc   private(ih, alpha_over_g, g_over_alpha,                                                   &
         !$acc           ql, qr, qbl, qbr,                                                             &
         !$acc           p_face, z_face,                                                               &
         !$acc           p_edge_plus, p_edge_minus, p2l, p2r,                                          &
@@ -1201,6 +1204,7 @@ contains
 
             el = G%face(7,iface)
             er = G%face(8,iface)
+            ih = mf%face_half(iface)   ! 0, or the half of the coarse (left) face
 
             !$acc loop seq
             do k = 1, nlayers_f
@@ -1231,7 +1235,7 @@ contains
                     jl = mf%imapl(2,n,1,iface)
                     kl = mf%imapl(3,n,1,iface)
                     I  = G%intma(il,jl,kl,el)
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     ql(1,k) = ql(1,k) + hi*qprime_df(1,I,k)
                     ql(2,k) = ql(2,k) + hi*qprime_df(2,I,k)
                     ql(3,k) = ql(3,k) + hi*qprime_df(3,I,k)
@@ -1474,7 +1478,7 @@ contains
 
                 !$acc loop seq
                 do n = 1, ngl_f
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     il = mf%imapl(1,n,1,iface)
                     jl = mf%imapl(2,n,1,iface)
                     kl = mf%imapl(3,n,1,iface)
@@ -2143,6 +2147,8 @@ contains
 
         implicit none
 
+        integer :: ih   ! half of the coarse face (hanging faces), 0 otherwise
+
         type(grid),    intent(in)    :: G
         type(input),   intent(in)    :: inp
         type(basis),   intent(in)    :: b
@@ -2196,6 +2202,7 @@ contains
 
             el = G%face(7,iface)
             er = G%face(8,iface)
+            ih = mf%face_half(iface)   ! 0, or the half of the coarse (left) face
 
             do k = 1, nlayers_f
                 alpha_over_g(k) = init%alpha_mlswe(k) / gravity
@@ -2223,7 +2230,7 @@ contains
                     jl = mf%imapl(2,n,1,iface)
                     kl = mf%imapl(3,n,1,iface)
                     I  = G%intma(il,jl,kl,el)
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     ql(1,k) = ql(1,k) + hi*qprime_df(1,I,k)
                     ql(2,k) = ql(2,k) + hi*qprime_df(2,I,k)
                     ql(3,k) = ql(3,k) + hi*qprime_df(3,I,k)
@@ -2531,7 +2538,7 @@ contains
                 flux_zr = nxl*wdp_flux(1,k) + nyl*wdp_flux(2,k) + nzl*(wdp_flux(3,k) + hr)
 
                 do n = 1, ngl_f
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     il = mf%imapl(1,n,1,iface)
                     jl = mf%imapl(2,n,1,iface)
                     kl = mf%imapl(3,n,1,iface)
@@ -2646,6 +2653,8 @@ contains
 
         implicit none
 
+        integer :: ih   ! half of the coarse face (hanging faces), 0 otherwise
+
         type(grid),    intent(in)    :: G
         type(input),   intent(in)    :: inp
         type(basis),   intent(in)    :: b
@@ -2677,13 +2686,14 @@ contains
 
         bcl%sum_layer_mass_flux_face = 0.0
 
-        !$acc data present(G%face, G%face_type, G%intma,                          &
+        !$acc data present(mf%face_half, mf%psiq_face,                                   &
+        !$acc              G%face, G%face_type, G%intma,                          &
         !$acc               mf%imapl, mf%imapr, mf%normal_vector_q, mf%jac_faceq, &
         !$acc               b%psiq, init%alpha_mlswe, btp%ope_face_ave, btp%uvb_face_ave,           &
         !$acc               btp%btp_mass_flux_face_ave, qprime_df, dp_advec)
 
         !$acc parallel loop gang                                                  &
-        !$acc   private(flux_edge_u, flux_edge_v, flux_dp, dp_lr, ql, qr, qbl, qbr, &
+        !$acc   private(ih, flux_edge_u, flux_edge_v, flux_dp, dp_lr, ql, qr, qbl, qbr, &
         !$acc           el, er, k, iquad, il, jl, ir, jr, I, kl, kr, n,            &
         !$acc           wq, nxl, nyl, hi, dpl, dpr, uu, vv, flux, un,              &
         !$acc           ul, ur, vl, vr, weight, dp_deficit, flux_u, flux_v,        &
@@ -2695,6 +2705,7 @@ contains
 
             el = G%face(7,iface)
             er = G%face(8,iface)
+            ih = mf%face_half(iface)   ! 0, or the half of the coarse (left) face
 
             !$acc loop seq
             do iquad = 1, nq_f
@@ -2719,7 +2730,7 @@ contains
                     jl = mf%imapl(2,n,1,iface)
                     kl = mf%imapl(3,n,1,iface)
                     I  = G%intma(il,jl,kl,el)
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     ql(1) = ql(1) + hi*qprime_df(1,I,k)
                     ql(2) = ql(2) + hi*qprime_df(2,I,k)
                     ql(3) = ql(3) + hi*qprime_df(3,I,k)
@@ -2810,7 +2821,7 @@ contains
 
                 !$acc loop seq
                 do n = 1, ngl_f
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     il = mf%imapl(1,n,1,iface)
                     jl = mf%imapl(2,n,1,iface)
                     kl = mf%imapl(3,n,1,iface)
@@ -2958,6 +2969,8 @@ contains
 
         implicit none
 
+        integer :: ih   ! half of the coarse face (hanging faces), 0 otherwise
+
         type(grid),    intent(in)    :: G
         type(input),   intent(in)    :: inp
         type(basis),   intent(in)    :: b
@@ -2992,14 +3005,15 @@ contains
         bd_factor = inp%bcl_diss_fac
         bd_dry    = inp%dry_cutoff
 
-        !$acc data present(G%face, G%face_type, G%intma,                          &
+        !$acc data present(mf%face_half, mf%psiq_face,                                   &
+        !$acc              G%face, G%face_type, G%intma,                          &
         !$acc               mf%imapl, mf%imapr, mf%normal_vector_q, mf%jac_faceq, &
         !$acc               b%psiq, init%alpha_mlswe, btp%ope_face_ave,           &
         !$acc               btp%uvb_face_ave, btp%btp_mass_flux_face_ave,         &
         !$acc               qprime_df, dp_advec)
 
         !$acc parallel loop gang                                                  &
-        !$acc   private(dp_flux, dp_lr, ql, qr, qbl, qbr, g_over_alpha,           &
+        !$acc   private(ih, dp_flux, dp_lr, ql, qr, qbl, qbr, g_over_alpha,           &
         !$acc           el, er, k, iquad, il, jl, ir, jr, I, kl, kr, n,           &
         !$acc           wq, nxl, nyl, nzl, hi, dpl, dpr, uu, vv, ww, un,          &
         !$acc           ul, ur, vl, vr, wl, wr, dp_deficit, weight,               &
@@ -3011,6 +3025,7 @@ contains
 
             el = G%face(7,iface)
             er = G%face(8,iface)
+            ih = mf%face_half(iface)   ! 0, or the half of the coarse (left) face
 
             !$acc loop seq
             do k = 1, nlayers_f
@@ -3043,7 +3058,7 @@ contains
                     jl = mf%imapl(2,n,1,iface)
                     kl = mf%imapl(3,n,1,iface)
                     I  = G%intma(il,jl,kl,el)
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     ql(1,k) = ql(1,k) + hi*qprime_df(1,I,k)
                     ql(2,k) = ql(2,k) + hi*qprime_df(2,I,k)
                     ql(3,k) = ql(3,k) + hi*qprime_df(3,I,k)
@@ -3150,7 +3165,7 @@ contains
 
                 !$acc loop seq
                 do n = 1, ngl_f
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     il = mf%imapl(1,n,1,iface)
                     jl = mf%imapl(2,n,1,iface)
                     kl = mf%imapl(3,n,1,iface)

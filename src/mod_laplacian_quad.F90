@@ -1015,6 +1015,8 @@ contains
       integer, dimension(b%ngl) :: I_l, I_r
       integer :: ngl_f, nface_f
       logical :: has_w
+      integer :: ih, n   ! ih: half of the coarse face (hanging faces), 0 otherwise
+      real    :: hn
 
       beta  = 0.5
       alpha = 1.0 - beta
@@ -1027,14 +1029,14 @@ contains
 
       !$acc data present(G%face, G%face_type, G%intma,                       &
       !$acc               mf%imapl, mf%imapr, mf%normal_vector, mf%jac_face, &
-      !$acc               b%psi,                                               &
+      !$acc               b%psi, mf%face_half, mf%psig_face,                   &
       !$acc               btp%btp_dpp_graduvw_scaled, btp%pbprime_visc_scaled, &
       !$acc               btp%graduvb_face_ave,                                &
       !$acc               rhs, gradq)
 
       !$acc parallel loop gang                                                &
       !$acc   private(iel, ier, il, jl, kl, ir, jr, kr, ip,                  &
-      !$acc           I_l, I_r,                                               &
+      !$acc           I_l, I_r, ih, n, hn,                                    &
       !$acc           nx, ny, nz, un, wq,                                     &
       !$acc           ql_s, qr_s, btp_ql_s, btp_qr_s,                       &
       !$acc           flux_uv_visc_face,                                      &
@@ -1048,6 +1050,7 @@ contains
 
          iel = G%face(7, iface)
          ier = G%face(8, iface)
+         ih  = mf%face_half(iface)
 
          ! Left node indices of the face
          !$acc loop seq
@@ -1075,14 +1078,35 @@ contains
             ny = mf%normal_vector(2,iquad,1,iface)
             nz = mf%normal_vector(3,iquad,1,iface)
 
-            ip = I_l(iquad)
+            if (ih == 0) then
+               ip = I_l(iquad)
 
-            !$acc loop seq
-            do ivar = 1, nw
-               ql_s(ivar)     = gradq(ivar,ip)
-               btp_ql_s(ivar) = btp%btp_dpp_graduvw_scaled(ivar,ip)
-            end do
-            btp_ql_s(nw+1) = btp%pbprime_visc_scaled(ip)
+               !$acc loop seq
+               do ivar = 1, nw
+                  ql_s(ivar)     = gradq(ivar,ip)
+                  btp_ql_s(ivar) = btp%btp_dpp_graduvw_scaled(ivar,ip)
+               end do
+               btp_ql_s(nw+1) = btp%pbprime_visc_scaled(ip)
+            else
+               ! Half face: coarse-side nodes interpolated to the child's face node iquad
+               !$acc loop seq
+               do ivar = 1, nw
+                  ql_s(ivar)     = 0.0
+                  btp_ql_s(ivar) = 0.0
+               end do
+               btp_ql_s(nw+1) = 0.0
+               !$acc loop seq
+               do n = 1, ngl_f
+                  hn = mf%psig_face(n,iquad,ih)
+                  ip = I_l(n)
+                  !$acc loop seq
+                  do ivar = 1, nw
+                     ql_s(ivar)     = ql_s(ivar)     + hn*gradq(ivar,ip)
+                     btp_ql_s(ivar) = btp_ql_s(ivar) + hn*btp%btp_dpp_graduvw_scaled(ivar,ip)
+                  end do
+                  btp_ql_s(nw+1) = btp_ql_s(nw+1) + hn*btp%pbprime_visc_scaled(ip)
+               end do
+            end if
 
             if (ier > 0) then
 
@@ -1210,7 +1234,7 @@ contains
             ! Store RHS
             !$acc loop seq
             do i = 1, ngl_f
-               hi = b%psi(i,iquad)
+               hi = mf%psig_face(i,iquad,ih)
                ip = I_l(i)
                !$acc atomic update
                rhs(1,ip) = rhs(1,ip) + wq*hi*flux_qu
@@ -1280,6 +1304,8 @@ contains
       integer :: ngl_f, nlayers_f, nface_f
       logical :: has_w
       integer :: ip_face_L, ip_face_R
+      integer :: ih, n   ! ih: half of the coarse face (hanging faces), 0 otherwise
+      real    :: hn
 
       beta  = 0.5
       alpha = 1.0 - beta
@@ -1293,7 +1319,7 @@ contains
 
       !$acc data present(G%face, G%face_type, G%intma,                          &
       !$acc              mf%imapl, mf%imapr, mf%normal_vector, mf%jac_face,     &
-      !$acc              b%psi,                                                   &
+      !$acc              b%psi, mf%face_half, mf%psig_face,                       &
       !$acc              btp%graduvb_face_ave,                                   &
       !$acc              bcl%dpp_graduvw_scaled, bcl%dpprime_visc_scaled, bcl%qprime_df, &
       !$acc              tsp%wjac_df,                                             &
@@ -1304,7 +1330,7 @@ contains
       !$acc           qu_mean, qv_mean, qw_mean,                                     &
       !$acc           nx, ny, nz, un, wq, flux_qu, flux_qv, flux_qw, hi,            &
       !$acc           iel, ier, ip, il, jl, kl, ir, jr, kr, iquad, k, i, ivar,  &
-      !$acc           ip_face_L, ip_face_R) &
+      !$acc           ip_face_L, ip_face_R, ih, n, hn) &
       !$acc   firstprivate(alpha, beta, iflux, ngl_f, nlayers_f, nface_f, nw, has_w)
       do iface = 1, nface_f
 
@@ -1312,6 +1338,7 @@ contains
 
          iel = G%face(7,iface)
          ier = G%face(8,iface)
+         ih  = mf%face_half(iface)
 
          !$acc loop seq
          do k = 1, nlayers_f
@@ -1329,11 +1356,29 @@ contains
                ip_face_L = ip
                ip_face_R = ip   ! boundary: same node
 
-               !$acc loop seq
-               do ivar = 1, nw
-                  ql_cur(ivar) = bcl%dpp_graduvw_scaled(ivar,ip,k)
-               end do
-               ql_cur(nw+1) = bcl%dpprime_visc_scaled(ip,k)
+               if (ih == 0) then
+                  !$acc loop seq
+                  do ivar = 1, nw
+                     ql_cur(ivar) = bcl%dpp_graduvw_scaled(ivar,ip,k)
+                  end do
+                  ql_cur(nw+1) = bcl%dpprime_visc_scaled(ip,k)
+               else
+                  ! Half face: coarse-side nodes interpolated to the child's face node iquad
+                  !$acc loop seq
+                  do ivar = 1, nw+1
+                     ql_cur(ivar) = 0.0
+                  end do
+                  !$acc loop seq
+                  do n = 1, ngl_f
+                     hn = mf%psig_face(n,iquad,ih)
+                     ip = G%intma(mf%imapl(1,n,1,iface), mf%imapl(2,n,1,iface), mf%imapl(3,n,1,iface), iel)
+                     !$acc loop seq
+                     do ivar = 1, nw
+                        ql_cur(ivar) = ql_cur(ivar) + hn*bcl%dpp_graduvw_scaled(ivar,ip,k)
+                     end do
+                     ql_cur(nw+1) = ql_cur(nw+1) + hn*bcl%dpprime_visc_scaled(ip,k)
+                  end do
+               end if
 
                if (ier > 0) then
                   ir = mf%imapr(1,iquad,1,iface)
@@ -1418,7 +1463,7 @@ contains
 
                !$acc loop seq
                do i = 1, ngl_f
-                  hi = b%psi(i,iquad)
+                  hi = mf%psig_face(i,iquad,ih)
                   il = mf%imapl(1,i,1,iface)
                   jl = mf%imapl(2,i,1,iface)
                   kl = mf%imapl(3,i,1,iface)

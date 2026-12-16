@@ -1679,8 +1679,9 @@ contains
       real    :: pkl, pkr, ukl, ukr, vkl, vkr, wkl, wkr
       real    :: ope_ppl_k, ope_ppr_k, uv_cross_l, uv_cross_r
       real    :: wq_flux_pb, wq_flux_u, wq_flux_v, wq_flux_w
-      real,    dimension(b%ngl) :: hi_c
+      real,    dimension(b%ngl) :: hi_c, hr_c
       integer, dimension(b%ngl) :: I_l, I_r
+      integer :: ih
       logical :: has_w
 
       integer :: ngl_f, nq_f, nlayers_f, nface_f   ! scalar copies
@@ -1693,7 +1694,7 @@ contains
       !$acc data present(btp, rhs_btp, qb, qprime_df,                              &
       !$acc               G%face, G%face_type, G%intma,                             &
       !$acc               mf%imapl, mf%imapr, mf%normal_vector_q, mf%jac_faceq,   &
-      !$acc               b%psiq,                                                   &
+      !$acc               b%psiq, mf%face_half, mf%psiq_face,                       &
       !$acc               init%pbprime_df, init%alpha_mlswe,                        &
       !$acc               btp%H_face_ave, btp%ope_face_ave, btp%ope2_face_ave,     &
       !$acc               btp%btp_mass_flux_face_ave,                               &
@@ -1703,7 +1704,7 @@ contains
 
       !$acc parallel loop gang                                                      &
       !$acc   private(el, er, il, jl, kl, ir, jr, kr, I, n, k,                    &
-      !$acc           I_l, I_r, hi_c,                                              &
+      !$acc           I_l, I_r, hi_c, hr_c, ih,                                    &
       !$acc           qbl, qbr, pbl, pbr,                                          &
       !$acc           nxl, nyl, nzl, wq, hi, hp, un,                               &
       !$acc           clam, one_eta, one_eta2, half_clam, quarter_clam,            &
@@ -1725,6 +1726,7 @@ contains
 
          el = G%face(7, iface)
          er = G%face(8, iface)
+         ih = mf%face_half(iface)   ! 0, or the half of the coarse (left) face
 
          ! Node indices of the face
          !$acc loop seq
@@ -1754,7 +1756,8 @@ contains
 
             !$acc loop seq
             do n = 1, ngl_f
-               hi_c(n) = b%psiq(n, iquad)
+               hi_c(n) = mf%psiq_face(n, iquad, ih)
+               hr_c(n) = b%psiq(n, iquad)
             end do
 
             ! Left state
@@ -1781,7 +1784,7 @@ contains
                pbr = 0.0
                !$acc loop seq
                do n = 1, ngl_f
-                  hi = hi_c(n)
+                  hi = hr_c(n)
                   I  = I_r(n)
                   hp = hi / qb(1,I)
                   qbr(1) = qbr(1) + hi * qb(1,I)
@@ -1863,7 +1866,7 @@ contains
                   pkr = 0.0;  ukr = 0.0;  vkr = 0.0;  wkr = 0.0
                   !$acc loop seq
                   do n = 1, ngl_f
-                     hi  = hi_c(n)
+                     hi  = hr_c(n)
                      I   = I_r(n)
                      pkr = pkr + hi * qprime_df(1, I, k)
                      ukr = ukr + hi * qprime_df(2, I, k)
@@ -2017,7 +2020,7 @@ contains
             if (er > 0) then
                !$acc loop seq
                do n = 1, ngl_f
-                  hi = hi_c(n)
+                  hi = hr_c(n)
                   I  = I_r(n)
                   !$acc atomic update
                   rhs_btp(1,I) = rhs_btp(1,I) + hi * wq_flux_pb

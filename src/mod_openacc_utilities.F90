@@ -142,6 +142,7 @@ contains
       !$acc enter data copyin(mf%imapl, mf%imapr, mf%normal_vector,           &
       !$acc                   mf%normal_vector_q, mf%jac_faceq, mf%jac_face)
       !$acc enter data copyin(mf%face_I)
+      !$acc enter data copyin(mf%face_half, mf%face_half_r, mf%psiq_face, mf%psig_face)
 
       ! mod_variables (btp_CS)
       !$acc enter data copyin(btp)

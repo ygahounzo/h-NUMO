@@ -17,11 +17,12 @@ module mod_initial
     use mod_input
     
     use mod_initial_mlswe, only: bot_topo_derivatives, &
-        wind_stress_coriolis, ssprk_coefficients
+        wind_stress_coriolis, ssprk_coefficients, interpolate_pbprime_init
 
     use mod_tensor,  only: compute_gradient_quad, compute_gradient_df
-    use mod_face,    only: face_CS
+    use mod_face,    only: face_CS, mod_face_snap_nodal, mod_face_hanging_mismatch
     use mod_metrics, only: metrics
+    use mod_parallel, only: parallel_CS
 
     type initial
         ! module variables and parameters
@@ -53,14 +54,14 @@ module mod_initial
 
     end type initial
 
-    public :: mod_initial_create, initial
+    public :: mod_initial_create, initial, mod_initial_bed
 
     private
 
     contains
 
     !-----------------------------------------------------------------------
-    subroutine mod_initial_create(inp, b, G, mf, init, mt)
+    subroutine mod_initial_create(inp, b, G, mf, init, mt, par)
 
         implicit none
 
@@ -71,6 +72,7 @@ module mod_initial
         type(face_CS), intent(in)           :: mf
         type(metrics), intent(in), optional :: mt
         type(initial), intent(out)          :: init
+        type(parallel_CS), intent(in), optional :: par
 
         integer i, iperturbation, ip
         real time
@@ -170,6 +172,9 @@ module mod_initial
                     error stop "bcl_diss_fac requires density nondecreasing from top to bottom"
             end if
 
+            ! Hanging faces: child face nodes take the coarse face trace of every initial field
+            if (present(par)) call snap_initial_fields(inp, b, G, mf, par, init)
+
             init%zbot_df_init = init%zbot_df
                 
             call bot_topo_derivatives(b, G, inp, mf, init%zbot, init%zbot_face, init%zbot_df)
@@ -198,6 +203,9 @@ module mod_initial
                 init%a_bcl, init%b_bcl, init%tau_wind_df, init%coriolis_3d_quad, init%kvector)
             call ssprk_coefficients(inp, init%ssprk_a, init%ssprk_beta, init%ssprk_w, init%ssprk_a_bcl, init%ssprk_beta_bcl)
 
+            ! Hanging faces: the face geometry and the bed must be one trace on both sides
+            if (present(par)) call check_hanging_traces(b, G, mf, par, init)
+
         endif
 
         !Set-up Times
@@ -207,6 +215,169 @@ module mod_initial
         inp%write_restart_time = inp%write_restart_time*inp%time_scale
 
     end subroutine mod_initial_create
+
+    !> Bed (zbot_df, m, negative down) of the multilayer initial conditions on grid G,
+    !> before faces exist: used to choose the elements to refine (nc_depth_band). The
+    !> initial-condition routine runs on scratch arrays; only the bed is kept (the
+    !> face interpolation of p_b is skipped without faces).
+    subroutine mod_initial_bed(inp, b, G, zbot_df)
+
+        implicit none
+
+        type(input),   intent(inout) :: inp
+        type(basis),   intent(in)    :: b
+        type(grid),    intent(in)    :: G
+        real,          intent(out)   :: zbot_df(G%npoin)
+
+        type(initial) :: tmp
+        type(face_CS) :: mf0
+        integer :: nl, np
+
+        nl = inp%nlayers
+        np = G%npoin
+        allocate(tmp%q_df(inp%nvar_bcl,np,nl), tmp%pbprime_df(np), tmp%qb_df(inp%nvar_btp,np), &
+            tmp%alpha_mlswe(nl), tmp%tau_wind_df(2,np), tmp%kvector(3,np), tmp%zbot_df(np), &
+            tmp%pbprime_df_face(2,b%ngl,max(G%nface,1)), tmp%z_interface(np,nl+1), &
+            tmp%z_interface_initial(np,nl+1), tmp%z_init_flag(np,nl), tmp%z_init_flag_elem(G%nelem,nl))
+        tmp%q_df = 0.0; tmp%pbprime_df = 0.0; tmp%qb_df = 0.0; tmp%tau_wind_df = 0.0
+        tmp%zbot_df = 0.0; tmp%z_interface = 0.0; tmp%z_interface_initial = 0.0
+        call create_kvector(tmp%kvector, G%coord, np, inp%geometry_type)
+
+        if (is_sphere_geometry(inp%geometry_type)) then
+            call initial_conditions_sphere(tmp%q_df, tmp%pbprime_df, tmp%qb_df, &
+                tmp%alpha_mlswe, tmp%pbprime_df_face, tmp%zbot_df, tmp%tau_wind_df, tmp%kvector, &
+                nl, b, G, inp, mf0)
+        else
+            call initial_conditions(inp, G, b, mf0, tmp)
+        end if
+        zbot_df = tmp%zbot_df
+
+    end subroutine mod_initial_bed
+
+    !> Hanging faces: the initial nodal fields at the child nodes of each hanging face
+    !> are set to the coarse element's face polynomial there (mod_face_snap_nodal), so
+    !> the bed and the layers seen from both sides of a half face are one trace and a
+    !> lake at rest over topography stays balanced across the face. All fields go
+    !> through the same linear map, so dp = g/alpha (z_k - z_k+1), p_b = sum dp and
+    !> q_b = sum q stay exact at the moved nodes. No-op without hanging faces.
+    !> These are all the nodal fields the initial-condition routines set; everything
+    !> else in init is derived from them (or from the snapped coordinates) afterwards.
+    !> A new nodal field set by the initial conditions belongs here; the bed is also
+    !> checked once more in check_hanging_traces.
+    !> Interpolation does not keep thicknesses non-negative: a layer that vanishes at
+    !> a hanging face (outcrop on the refinement boundary) is refused.
+    subroutine snap_initial_fields(inp, b, G, mf, par, init)
+
+        use mpi
+        use mod_mpi_utilities, only: irank, irank0, MPI_PRECISION
+
+        implicit none
+
+        type(input),       intent(in)    :: inp
+        type(basis),       intent(in)    :: b
+        type(grid),        intent(in)    :: G
+        type(face_CS),     intent(in)    :: mf
+        type(parallel_CS), intent(in)    :: par
+        type(initial),     intent(inout) :: init
+
+        real, dimension(:,:), allocatable :: f
+        integer :: nl, nvb, nvt, nf, k, i0, nneg, nneg_all, ierr
+        logical :: lhanging
+        real    :: dmax
+
+        nl  = inp%nlayers
+        nvb = size(init%q_df, 1)
+        nvt = size(init%qb_df, 1)
+        nf  = 2 + nvt + nvb*nl + 2*(nl+1) + 2
+        allocate(f(nf, G%npoin))
+
+        f(1,:) = init%zbot_df
+        f(2,:) = init%pbprime_df
+        f(3:2+nvt,:) = init%qb_df
+        i0 = 2 + nvt
+        do k = 1, nl
+            f(i0+1:i0+nvb,:) = init%q_df(:,:,k)
+            i0 = i0 + nvb
+        end do
+        do k = 1, nl+1
+            f(i0+1,:) = init%z_interface(:,k)
+            f(i0+2,:) = init%z_interface_initial(:,k)
+            i0 = i0 + 2
+        end do
+        f(i0+1:i0+2,:) = init%tau_wind_df
+
+        call mod_face_snap_nodal(G, b, mf, par, f, lhanging, dmax)
+
+        if (lhanging) then
+            ! outcrop on the refinement boundary: a thickness pushed below zero
+            nneg = 0
+            i0 = 2 + nvt
+            do k = 1, nl
+                nneg = nneg + count(f(i0+1,:) < 0.0 .and. init%q_df(1,:,k) >= 0.0)
+                i0 = i0 + nvb
+            end do
+            call MPI_Allreduce(nneg, nneg_all, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
+            if (nneg_all > 0) then
+                if (irank == irank0) print '(a,i8,a)', ' hanging faces: ', nneg_all, &
+                    ' nodes get a negative layer thickness from the coarse face trace'
+                error stop 'hanging faces: a layer vanishes on the refinement boundary (outcrop); move the refined region'
+            end if
+
+            init%zbot_df    = f(1,:)
+            init%pbprime_df = f(2,:)
+            init%qb_df      = f(3:2+nvt,:)
+            i0 = 2 + nvt
+            do k = 1, nl
+                init%q_df(:,:,k) = f(i0+1:i0+nvb,:)
+                i0 = i0 + nvb
+            end do
+            do k = 1, nl+1
+                init%z_interface(:,k)         = f(i0+1,:)
+                init%z_interface_initial(:,k) = f(i0+2,:)
+                i0 = i0 + 2
+            end do
+            init%tau_wind_df = f(i0+1:i0+2,:)
+            call interpolate_pbprime_init(init%pbprime_df_face, init%pbprime_df, b, G, inp, mf)
+        end if
+
+        deallocate(f)
+
+    end subroutine snap_initial_fields
+
+    !> Hanging faces: the face geometry and the bed are kept static, so after the
+    !> snapping both must be one trace on the two sides of every half face. A larger
+    !> difference means a coordinate or bed change after mod_face_snap_hanging /
+    !> snap_initial_fields (it would break the lake at rest at that face): stop.
+    !> The layer state itself may jump across faces (DG) and is not checked.
+    subroutine check_hanging_traces(b, G, mf, par, init)
+
+        use mpi
+        use mod_mpi_utilities, only: irank, irank0, MPI_PRECISION
+
+        implicit none
+
+        type(basis),       intent(in) :: b
+        type(grid),        intent(in) :: G
+        type(face_CS),     intent(in) :: mf
+        type(parallel_CS), intent(in) :: par
+        type(initial),     intent(in) :: init
+
+        real :: dx, dz, xs, zs, xs_g, zs_g
+        integer :: ierr
+
+        dx = mod_face_hanging_mismatch(G, b, mf, par, G%coord)
+        dz = mod_face_hanging_mismatch(G, b, mf, par, reshape(init%zbot_df, (/1, G%npoin/)))
+        xs = maxval(abs(G%coord))
+        zs = max(1.0, maxval(abs(init%zbot_df)))
+        call MPI_Allreduce(xs, xs_g, 1, MPI_PRECISION, MPI_MAX, MPI_COMM_WORLD, ierr)
+        call MPI_Allreduce(zs, zs_g, 1, MPI_PRECISION, MPI_MAX, MPI_COMM_WORLD, ierr)
+        if (dx > 1.0e-10*xs_g .or. dz > 1.0e-10*zs_g) then
+            if (irank == irank0) print '(a,es10.3,a,es10.3,a)', ' hanging faces: geometry differs by ', dx, &
+                ' m, bed by ', dz, ' m between the two sides'
+            error stop 'hanging faces: geometry or bed not continuous across a hanging face'
+        end if
+
+    end subroutine check_hanging_traces
 
     subroutine btp_dt_limit(inp, b, G, init)
 

@@ -13,6 +13,9 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
 
    implicit none
 
+   integer :: ihl, ihr   ! half-face basis slots: own side, remote side (0 = conforming)
+   real    :: hr
+
    type(grid),        intent(in)    :: G
    type(input),       intent(in)    :: inp
    type(basis),       intent(in)    :: b
@@ -55,8 +58,9 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
    call mpi_face_gather_setup(G, b, mf, ref, inp%nlayers)
 
    ! One gang per MPI face, vector over iquad
-   !$acc parallel loop async(1) gang private(iface, el, flux) &
+   !$acc parallel loop async(1) gang private(ihl, ihr, iface, el, flux) &
    !$acc    present(G%face, G%intma, mf%normal_vector_q, mf%jac_faceq, mf%imapl, &
+   !$acc            mf%face_half, mf%face_half_r, mf%psiq_face,                  &
    !$acc            b%psiq, init%alpha_mlswe, ref%q_send, ref%q_recv, rhs, &
    !$acc            btp%btp_mass_flux_face_ave, btp%H_face_ave, &
    !$acc            btp%Qu_face_ave, btp%Qv_face_ave, btp%Qw_face_ave, btp%ope_face_ave, &
@@ -66,6 +70,8 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
    do kk = 1, nboun_valid
       iface = ref%face_pack_list(kk)
       el    = G%face(7, iface)
+      ihl   = mf%face_half(iface)
+      ihr   = mf%face_half_r(iface)
 
       ! Compute fluxes and accumulate face-averaged quantities
       !$acc loop vector &
@@ -81,13 +87,14 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
          qbl = 0.0; qbr = 0.0; pbl = 0.0; pbr = 0.0
          !$acc loop seq
          do n = 1, ngl_f
-            hi           = b%psiq(n,iquad)
+            hi           = mf%psiq_face(n,iquad,ihl)
+            hr           = mf%psiq_face(n,iquad,ihr)
             qbl(1:2) = qbl(1:2) + hi*ref%q_send(1:2,n,kk)
             qbl(3:nvarb_f) = qbl(3:nvarb_f) + (hi/ref%q_send(1,n,kk))*ref%q_send(3:nvarb_f,n,kk)
             pbl          = pbl      + hi*ref%q_send(pb_idx_f,n,kk)
-            qbr(1:2) = qbr(1:2) + hi*ref%q_recv(1:2,n,kk)
-            qbr(3:nvarb_f) = qbr(3:nvarb_f) + (hi/ref%q_recv(1,n,kk))*ref%q_recv(3:nvarb_f,n,kk)
-            pbr          = pbr      + hi*ref%q_recv(pb_idx_f,n,kk)
+            qbr(1:2) = qbr(1:2) + hr*ref%q_recv(1:2,n,kk)
+            qbr(3:nvarb_f) = qbr(3:nvarb_f) + (hr/ref%q_recv(1,n,kk))*ref%q_recv(3:nvarb_f,n,kk)
+            pbr          = pbr      + hr*ref%q_recv(pb_idx_f,n,kk)
          end do
 
          ! Mass flux from the interpolated velocity
@@ -132,16 +139,17 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
             ii = pb_idx_f + (k-1)*bcl_stride_f
             !$acc loop seq
             do n = 1, ngl_f
-               hi  = b%psiq(n,iquad)
+               hi  = mf%psiq_face(n,iquad,ihl)
+               hr  = mf%psiq_face(n,iquad,ihr)
                ppl = ppl + hi*ref%q_send(ii+1,n,kk)
-               ppr = ppr + hi*ref%q_recv(ii+1,n,kk)
+               ppr = ppr + hr*ref%q_recv(ii+1,n,kk)
                upl = upl + hi*ref%q_send(ii+2,n,kk)
-               upr = upr + hi*ref%q_recv(ii+2,n,kk)
+               upr = upr + hr*ref%q_recv(ii+2,n,kk)
                vpl = vpl + hi*ref%q_send(ii+3,n,kk)
-               vpr = vpr + hi*ref%q_recv(ii+3,n,kk)
+               vpr = vpr + hr*ref%q_recv(ii+3,n,kk)
                if (has_w) then
                   wpl = wpl + hi*ref%q_send(ii+4,n,kk)
-                  wpr = wpr + hi*ref%q_recv(ii+4,n,kk)
+                  wpr = wpr + hr*ref%q_recv(ii+4,n,kk)
                end if
             end do
 
@@ -250,7 +258,7 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
 
          !$acc loop seq
          do iquad = 1, nq_f
-            wqh = mf%jac_faceq(iquad,1,iface) * b%psiq(n,iquad)
+            wqh = mf%jac_faceq(iquad,1,iface) * mf%psiq_face(n,iquad,ihl)
             r1  = r1 + wqh*flux(1,iquad)
             r2  = r2 + wqh*flux(2,iquad)
             r3  = r3 + wqh*flux(3,iquad)
@@ -573,6 +581,8 @@ subroutine create_nbhs_face_df_lap(G, inp, b, mf, par, btp, rhs, ref, tsp, nvarb
    integer :: ngl_f, nboun_f, nw
    real :: wq, iflux, alpha, beta, nxl, nyl, nzl, hi, flux_qu, flux_qv, flux_qw
    logical :: has_w
+   integer :: ihl, ihr, n, nvl     ! half-face basis slots: own side, remote side (0 = conforming)
+   real, dimension(20) :: sl, sr   ! own / remote buffer values at the face node (2*nw+2 <= 20)
 
    real, dimension(3) :: qu_mean, qv_mean, qw_mean
    real, dimension(9,2) :: flux_uv_visc_face
@@ -585,39 +595,61 @@ subroutine create_nbhs_face_df_lap(G, inp, b, mf, par, btp, rhs, ref, tsp, nvarb
    alpha   = 1.0 - beta
    iflux   = 0.0
    nw      = inp%ngraduvw_var
+   nvl     = 2*nw + 2
    has_w   = (nvarb == 3)
 
    !$acc parallel loop gang                                                  &
-   !$acc    private(iface, el, iquad, i, ip, ivar,                           &
+   !$acc    private(iface, el, iquad, i, ip, ivar, ihl, ihr, n, sl, sr,      &
    !$acc            nxl, nyl, nzl, wq, hi, flux_qu, flux_qv, flux_qw,        &
    !$acc            qu_mean, qv_mean, qw_mean, flux_uv_visc_face,            &
    !$acc            qul, qur, qvl, qvr, qwl, qwr, grad_uvb_pb_l, grad_uvb_pb_r, &
    !$acc            il, jl, kl)                                              &
    !$acc    present(G%face, G%intma, mf%imapl, mf%normal_vector,             &
    !$acc            mf%jac_face, b%psi,                                      &
+   !$acc            mf%face_half, mf%face_half_r, mf%psig_face,              &
    !$acc            par%nbh_send_recv,                                       &
    !$acc            ref%q_send_lap, ref%q_recv_lap,                          &
    !$acc            btp%graduvb_face_ave, rhs)                               &
-   !$acc    firstprivate(ngl_f, nboun_f, alpha, beta, iflux, nw, has_w)
+   !$acc    firstprivate(ngl_f, nboun_f, alpha, beta, iflux, nw, nvl, has_w)
    do kk = 1, nboun_f
       iface = par%nbh_send_recv(kk)
       el    = G%face(7, iface)
+      ihl   = mf%face_half(iface)
+      ihr   = mf%face_half_r(iface)
 
       !$acc loop seq
       do iquad = 1, ngl_f
 
-         do ivar = 1, nw
-            grad_uvb_pb_l(ivar) = ref%q_send_lap(nw+1+ivar, iquad, kk)
-            grad_uvb_pb_r(ivar) = ref%q_recv_lap(nw+1+ivar, iquad, kk)
-         end do
-         grad_uvb_pb_l(nw+1) = ref%q_send_lap(2*nw+2, iquad, kk)
-         grad_uvb_pb_r(nw+1) = ref%q_recv_lap(2*nw+2, iquad, kk)
+         ! own and remote values at this face node (MPI half faces: interpolated)
+         if (ihl == 0) then
+            sl(1:nvl) = ref%q_send_lap(1:nvl, iquad, kk)
+         else
+            sl(1:nvl) = 0.0
+            do n = 1, ngl_f
+               sl(1:nvl) = sl(1:nvl) + mf%psig_face(n,iquad,ihl)*ref%q_send_lap(1:nvl,n,kk)
+            end do
+         end if
+         if (ihr == 0) then
+            sr(1:nvl) = ref%q_recv_lap(1:nvl, iquad, kk)
+         else
+            sr(1:nvl) = 0.0
+            do n = 1, ngl_f
+               sr(1:nvl) = sr(1:nvl) + mf%psig_face(n,iquad,ihr)*ref%q_recv_lap(1:nvl,n,kk)
+            end do
+         end if
 
          do ivar = 1, nw
-            flux_uv_visc_face(ivar,1) = grad_uvb_pb_l(nw+1)*ref%q_send_lap(ivar,iquad,kk) + grad_uvb_pb_l(ivar)
-            flux_uv_visc_face(ivar,2) = grad_uvb_pb_r(nw+1)*ref%q_recv_lap(ivar,iquad,kk) + grad_uvb_pb_r(ivar)
-            btp%graduvb_face_ave(ivar,1,iquad,iface) = btp%graduvb_face_ave(ivar,1,iquad,iface) + ref%q_send_lap(ivar,iquad,kk)
-            btp%graduvb_face_ave(ivar,2,iquad,iface) = btp%graduvb_face_ave(ivar,2,iquad,iface) + ref%q_recv_lap(ivar,iquad,kk)
+            grad_uvb_pb_l(ivar) = sl(nw+1+ivar)
+            grad_uvb_pb_r(ivar) = sr(nw+1+ivar)
+         end do
+         grad_uvb_pb_l(nw+1) = sl(2*nw+2)
+         grad_uvb_pb_r(nw+1) = sr(2*nw+2)
+
+         do ivar = 1, nw
+            flux_uv_visc_face(ivar,1) = grad_uvb_pb_l(nw+1)*sl(ivar) + grad_uvb_pb_l(ivar)
+            flux_uv_visc_face(ivar,2) = grad_uvb_pb_r(nw+1)*sr(ivar) + grad_uvb_pb_r(ivar)
+            btp%graduvb_face_ave(ivar,1,iquad,iface) = btp%graduvb_face_ave(ivar,1,iquad,iface) + sl(ivar)
+            btp%graduvb_face_ave(ivar,2,iquad,iface) = btp%graduvb_face_ave(ivar,2,iquad,iface) + sr(ivar)
          end do
 
          nxl = mf%normal_vector(1, iquad, 1, iface)
@@ -657,7 +689,7 @@ subroutine create_nbhs_face_df_lap(G, inp, b, mf, par, btp, rhs, ref, tsp, nvarb
 
          !$acc loop seq
          do i = 1, ngl_f
-            hi = b%psi(i, iquad)
+            hi = mf%psig_face(i, iquad, ihl)
             il = mf%imapl(1, i, 1, iface)
             jl = mf%imapl(2, i, 1, iface)
             kl = mf%imapl(3, i, 1, iface)
@@ -692,6 +724,9 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
    use mod_bcl_dissipation, only: internal_wave_diss
 
    implicit none
+
+   integer :: ihl, ihr   ! half-face basis slots: own side, remote side (0 = conforming)
+   real    :: hr
 
    type(grid),        intent(in)    :: G
    type(input),       intent(in)    :: inp
@@ -736,6 +771,7 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
    bd_dry        = inp%dry_cutoff
 
    !$acc data present(ref%face_pack_list, G%face, G%intma,                        &
+   !$acc              mf%face_half, mf%face_half_r, mf%psiq_face,                 &
    !$acc              mf%imapl, mf%normal_vector_q, mf%jac_faceq,                 &
    !$acc              b%psiq,                                                       &
    !$acc              btp%ope_face_ave, btp%uvb_face_ave, btp%ope2_face_ave,       &
@@ -745,7 +781,7 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
    !$acc              q_send_bcl, q_recv_bcl, rhs)
 
    !$acc parallel loop gang                                                         &
-   !$acc   private(ql, qr, alpha_over_g, g_over_alpha,                             &
+   !$acc   private(ihl, ihr, hr, ql, qr, alpha_over_g, g_over_alpha,                             &
    !$acc           p_face, z_face, p_edge_plus, p_edge_minus, z_edge_plus, z_edge_minus, &
    !$acc           dp_flux, udp_flux, vdp_flux, H_face_q,                          &
    !$acc           dp_lr_l, dp_lr_r, udpl, udpr, vdpl, vdpr,                       &
@@ -763,6 +799,8 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
 
       iface = ref%face_pack_list(kk)
       el    = G%face(7, iface)
+      ihl   = mf%face_half(iface)
+      ihr   = mf%face_half_r(iface)
 
       !$acc loop seq
       do k = 1, nlayers_f
@@ -781,11 +819,12 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
          do k = 1, nlayers_f
             !$acc loop seq
             do n = 1, ngl_f
-               hi = b%psiq(n,iquad)
+               hi = mf%psiq_face(n,iquad,ihl)
+               hr  = mf%psiq_face(n,iquad,ihr)
                !$acc loop seq
                do ivar = 1, nvarb_f
                   ql(ivar,k) = ql(ivar,k) + hi*q_send_bcl(nvarb_f*(k-1)+ivar, n, kk)
-                  qr(ivar,k) = qr(ivar,k) + hi*q_recv_bcl(nvarb_f*(k-1)+ivar, n, kk)
+                  qr(ivar,k) = qr(ivar,k) + hr*q_recv_bcl(nvarb_f*(k-1)+ivar, n, kk)
                end do
             end do
 
@@ -948,7 +987,7 @@ subroutine create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, q_send_
             flux_y = nxl*vdp_flux(1,k)  + nyl*(vdp_flux(2,k) + H_face_q(k))
             !$acc loop seq
             do n = 1, ngl_f
-               hi = b%psiq(n,iquad)
+               hi = mf%psiq_face(n,iquad,ihl)
                il = mf%imapl(1,n,1,iface)
                jl = mf%imapl(2,n,1,iface)
                kl = mf%imapl(3,n,1,iface)
@@ -986,6 +1025,9 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    use mod_mpi_face_gather, only: mpi_face_gather_setup, mpi_face_add_bcl, bcl_mpi_buf
 
    implicit none
+
+   integer :: ihl, ihr   ! half-face basis slots: own side, remote side (0 = conforming)
+   real    :: hr
 
    type(grid),        intent(in)    :: G
    type(input),       intent(in)    :: inp
@@ -1035,6 +1077,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    call mpi_face_gather_setup(G, b, mf, ref, inp%nlayers)
 
    !$acc data present(ref%face_pack_list, G%face, G%intma,                        &
+   !$acc              mf%face_half, mf%face_half_r, mf%psiq_face,                 &
    !$acc              mf%imapl, mf%normal_vector_q, mf%jac_faceq,                 &
    !$acc              b%psiq,                                                       &
    !$acc              btp%ope_face_ave, btp%uvb_face_ave, btp%ope2_face_ave,       &
@@ -1045,7 +1088,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    !$acc              q_send_bcl, q_recv_bcl, bcl_mpi_buf)
 
    !$acc parallel loop gang                                                         &
-   !$acc   private(ql, qr, alpha_over_g, g_over_alpha,                             &
+   !$acc   private(ihl, ihr, hr, ql, qr, alpha_over_g, g_over_alpha,                             &
    !$acc           p_face, z_face, p_edge_plus, p_edge_minus, z_edge_plus, z_edge_minus, &
    !$acc           dp_flux, udp_flux, vdp_flux, wdp_flux, H_face_q,                &
    !$acc           dp_lr_l, dp_lr_r, udpl, udpr, vdpl, vdpr, wdpl, wdpr,           &
@@ -1063,6 +1106,8 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
 
       iface = ref%face_pack_list(kk)
       el    = G%face(7, iface)
+      ihl   = mf%face_half(iface)
+      ihr   = mf%face_half_r(iface)
 
       !$acc loop seq
       do k = 1, nlayers_f
@@ -1093,11 +1138,12 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
          do k = 1, nlayers_f
             !$acc loop seq
             do n = 1, ngl_f
-               hi = b%psiq(n,iquad)
+               hi = mf%psiq_face(n,iquad,ihl)
+               hr  = mf%psiq_face(n,iquad,ihr)
                !$acc loop seq
                do ivar = 1, nvarb_f
                   ql(ivar,k) = ql(ivar,k) + hi*q_send_bcl(nvarb_f*(k-1)+ivar, n, kk)
-                  qr(ivar,k) = qr(ivar,k) + hi*q_recv_bcl(nvarb_f*(k-1)+ivar, n, kk)
+                  qr(ivar,k) = qr(ivar,k) + hr*q_recv_bcl(nvarb_f*(k-1)+ivar, n, kk)
                end do
             end do
 
@@ -1308,7 +1354,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
             flux_z = nxl*wdp_flux(1,k) + nyl*wdp_flux(2,k) + nzl*(wdp_flux(3,k) + H_face_q(k))
             !$acc loop seq
             do n = 1, ngl_f
-               hi = b%psiq(n,iquad)
+               hi = mf%psiq_face(n,iquad,ihl)
                bcl_mpi_buf(1,n,k,kk) = bcl_mpi_buf(1,n,k,kk) + wq*hi*flux
                bcl_mpi_buf(2,n,k,kk) = bcl_mpi_buf(2,n,k,kk) + wq*hi*flux_x
                bcl_mpi_buf(3,n,k,kk) = bcl_mpi_buf(3,n,k,kk) + wq*hi*flux_y
@@ -1342,6 +1388,9 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
    use mod_bcl_dissipation, only: internal_wave_diss
 
    implicit none
+
+   integer :: ihl, ihr   ! half-face basis slots: own side, remote side (0 = conforming)
+   real    :: hr
 
    type(grid),        intent(in)    :: G
    type(input),       intent(in)    :: inp
@@ -1380,12 +1429,13 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
 
    ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
+   !$acc              mf%face_half, mf%face_half_r, mf%psiq_face,              &
    !$acc               mf%imapl, mf%normal_vector_q, mf%jac_faceq, b%psiq,     &
    !$acc               init%alpha_mlswe, btp%ope_face_ave, btp%uvb_face_ave,                     &
    !$acc               btp%btp_mass_flux_face_ave, q_send, q_recv, rhs)
 
    !$acc parallel loop gang                                                     &
-   !$acc   private(ql, qr, qbl, qbr, flux_edge_u, flux_edge_v, dp_lr, dp_deficit, &
+   !$acc   private(ihl, ihr, hr, ql, qr, qbl, qbr, flux_edge_u, flux_edge_v, dp_lr, dp_deficit, &
    !$acc           k, iface, iquad, el, il, jl, I, kl, n, ivar, index,          &
    !$acc           wq, nxl, nyl, hi, dpl, dpr, uu, vv, flux, ul, ur, vl, vr, weight, &
    !$acc           diss, pen_dp)                                                &
@@ -1394,6 +1444,8 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
 
       iface = ref%face_pack_list(kk)
       el    = G%face(7,iface)
+      ihl   = mf%face_half(iface)
+      ihr   = mf%face_half_r(iface)
 
       qbl(1,:) = btp%ope_face_ave(1,:,iface)
       qbl(2,:) = btp%uvb_face_ave(1,1,:,iface)
@@ -1416,13 +1468,14 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
             ql = 0.0; qr = 0.0
             !$acc loop seq
             do n = 1, ngl_f
-               hi = b%psiq(n,iquad)
+               hi = mf%psiq_face(n,iquad,ihl)
+               hr  = mf%psiq_face(n,iquad,ihr)
                !$acc loop seq
                do ivar = 1, nvarb_f
                   !Left Element
                   ql(ivar) = ql(ivar) + hi*q_send(index+ivar,n,kk)
                   !Right Element
-                  qr(ivar) = qr(ivar) + hi*q_recv(index+ivar,n,kk)
+                  qr(ivar) = qr(ivar) + hr*q_recv(index+ivar,n,kk)
                end do
             end do
 
@@ -1500,7 +1553,7 @@ subroutine create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, r
             !$acc loop seq
             do n = 1, ngl_f
 
-               hi = b%psiq(n,iquad)
+               hi = mf%psiq_face(n,iquad,ihl)
                il = mf%imapl(1,n,1,iface)
                jl = mf%imapl(2,n,1,iface)
                kl = mf%imapl(3,n,1,iface)
@@ -1534,6 +1587,9 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    use mod_mpi_face_gather, only: mpi_face_gather_setup, mpi_face_add_continuity, cont_mpi_buf
 
    implicit none
+
+   integer :: ihl, ihr   ! half-face basis slots: own side, remote side (0 = conforming)
+   real    :: hr
 
    type(grid),        intent(in)    :: G
    type(input),       intent(in)    :: inp
@@ -1580,12 +1636,13 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
 
    ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
+   !$acc              mf%face_half, mf%face_half_r, mf%psiq_face,              &
    !$acc               mf%imapl, mf%normal_vector_q, mf%jac_faceq, b%psiq,     &
    !$acc               init%alpha_mlswe, btp%ope_face_ave, btp%uvb_face_ave,   &
    !$acc               btp%btp_mass_flux_face_ave, q_send, q_recv, cont_mpi_buf)
 
    !$acc parallel loop gang                                                    &
-   !$acc   private(ql, qr, qbl, qbr, dp_flux, dp_lr, dp_deficit, g_over_alpha, &
+   !$acc   private(ihl, ihr, hr, ql, qr, qbl, qbr, dp_flux, dp_lr, dp_deficit, g_over_alpha, &
    !$acc           k, iface, iquad, el, il, jl, kl, I, n, ivar, index,         &
    !$acc           wq, nxl, nyl, nzl, hi, dpl, dpr, uu, vv, ww, un,            &
    !$acc           ul, ur, vl, vr, wl, wr, flux, weight, is_dry_l, is_dry_r,   &
@@ -1595,6 +1652,8 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
 
       iface = ref%face_pack_list(kk)
       el    = G%face(7,iface)
+      ihl   = mf%face_half(iface)
+      ihr   = mf%face_half_r(iface)
 
       !$acc loop seq
       do k = 1, nlayers_f
@@ -1625,11 +1684,12 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
             ql = 0.0; qr = 0.0
             !$acc loop seq
             do n = 1, ngl_f
-               hi = b%psiq(n,iquad)
+               hi = mf%psiq_face(n,iquad,ihl)
+               hr  = mf%psiq_face(n,iquad,ihr)
                !$acc loop seq
                do ivar = 1, nvarb_f
                   ql(ivar) = ql(ivar) + hi*q_send(index+ivar,n,kk)
-                  qr(ivar) = qr(ivar) + hi*q_recv(index+ivar,n,kk)
+                  qr(ivar) = qr(ivar) + hr*q_recv(index+ivar,n,kk)
                end do
             end do
 
@@ -1722,7 +1782,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
 
             !$acc loop seq
             do n = 1, ngl_f
-               hi = b%psiq(n,iquad)
+               hi = mf%psiq_face(n,iquad,ihl)
                cont_mpi_buf(n,k,kk) = cont_mpi_buf(n,k,kk) + wq*hi*flux
             end do
          end do
@@ -1770,6 +1830,8 @@ subroutine create_nbhs_face_df_lap_bcl(G, inp, b, mf, par, btp, ref, tsp, rhs, q
    integer :: ngl_f, nlayers_f, nboun_valid_f, nw, nvarb
    real    :: wq, nxl, nyl, nzl, hi, flux_qu, flux_qv, flux_qw, alpha, beta, iflux
    logical :: has_w
+   integer :: ihl, ihr, n                  ! half-face basis slots: own side, remote side (0 = conforming)
+   real, dimension(10) :: sl, sr           ! own / remote layer values at the face node (nw+1 <= 10)
    real, dimension(9,2) :: flux_uv_visc_face
    real, dimension(3)   :: qu_mean, qv_mean, qw_mean, qul, qur, qvl, qvr, qwl, qwr
 
@@ -1786,12 +1848,15 @@ subroutine create_nbhs_face_df_lap_bcl(G, inp, b, mf, par, btp, ref, tsp, rhs, q
    !$acc parallel loop gang &
    !$acc    present(ref%face_pack_list, G%face, G%intma, mf%imapl, mf%jac_face, &
    !$acc            mf%normal_vector, b%psi, btp%graduvb_face_ave, q_send, q_recv, &
+   !$acc            mf%face_half, mf%face_half_r, mf%psig_face, &
    !$acc            rhs) &
    !$acc    firstprivate(ngl_f, nlayers_f, nboun_valid_f, alpha, beta, iflux, nw, nvarb, has_w) &
-   !$acc    private(flux_uv_visc_face, qu_mean, qv_mean, qw_mean, qul, qur, qvl, qvr, qwl, qwr)
+   !$acc    private(ihl, ihr, n, sl, sr, flux_uv_visc_face, qu_mean, qv_mean, qw_mean, qul, qur, qvl, qvr, qwl, qwr)
    do kk = 1, nboun_valid_f
       iface = ref%face_pack_list(kk)
       el    = G%face(7, iface)
+      ihl   = mf%face_half(iface)
+      ihr   = mf%face_half_r(iface)
 
       !$acc loop seq
       do k = 1, nlayers_f
@@ -1799,11 +1864,29 @@ subroutine create_nbhs_face_df_lap_bcl(G, inp, b, mf, par, btp, ref, tsp, rhs, q
 
          !$acc loop seq
          do iquad = 1, ngl_f
+
+            ! own and remote values at this face node (MPI half faces: interpolated)
+            if (ihl == 0) then
+               sl(1:nvarb) = q_send(index+1:index+nvarb, iquad, kk)
+            else
+               sl(1:nvarb) = 0.0
+               do n = 1, ngl_f
+                  sl(1:nvarb) = sl(1:nvarb) + mf%psig_face(n,iquad,ihl)*q_send(index+1:index+nvarb,n,kk)
+               end do
+            end if
+            if (ihr == 0) then
+               sr(1:nvarb) = q_recv(index+1:index+nvarb, iquad, kk)
+            else
+               sr(1:nvarb) = 0.0
+               do n = 1, ngl_f
+                  sr(1:nvarb) = sr(1:nvarb) + mf%psig_face(n,iquad,ihr)*q_recv(index+1:index+nvarb,n,kk)
+               end do
+            end if
             do ivar = 1, nw
-               flux_uv_visc_face(ivar,1) = q_send(index+nw+1,iquad,kk)* &
-                  btp%graduvb_face_ave(ivar,1,iquad,iface) + q_send(index+ivar,iquad,kk)
-               flux_uv_visc_face(ivar,2) = q_recv(index+nw+1,iquad,kk)* &
-                  btp%graduvb_face_ave(ivar,2,iquad,iface) + q_recv(index+ivar,iquad,kk)
+               flux_uv_visc_face(ivar,1) = sl(nw+1)* &
+                  btp%graduvb_face_ave(ivar,1,iquad,iface) + sl(ivar)
+               flux_uv_visc_face(ivar,2) = sr(nw+1)* &
+                  btp%graduvb_face_ave(ivar,2,iquad,iface) + sr(ivar)
             end do
 
             nxl = mf%normal_vector(1,iquad,1,iface)
@@ -1844,7 +1927,7 @@ subroutine create_nbhs_face_df_lap_bcl(G, inp, b, mf, par, btp, ref, tsp, rhs, q
                     + (qw_mean(3) - iflux*qwl(3))*nzl
 
             do i = 1, ngl_f
-               hi = b%psi(i, iquad)
+               hi = mf%psig_face(i, iquad, ihl)
                il = mf%imapl(1,i,1,iface)
                jl = mf%imapl(2,i,1,iface)
                kl = mf%imapl(3,i,1,iface)

@@ -137,6 +137,7 @@ module mod_input
       real                  :: xlim_min, xlim_max
       real                  :: ylim_min, ylim_max
       real                  :: zlim_min, zlim_max
+      real, dimension(2)    :: nc_depth_band
       integer, dimension(10) :: amr_indicator_variables
       real, dimension(2)     :: amr_smoothness_limits
       real, dimension(2)     :: amr_max_min_lim
@@ -352,7 +353,7 @@ module mod_input
       integer                :: full_stress_flg = 0
       integer                :: is_non_conforming_flg = 0
       logical                :: interp_cg_flux_flg = .false.
-      integer                :: max_mesh_lvl = 0
+      integer                :: max_mesh_lvl = 0  ! start-up refinement levels inside the box/band (0 = 1 level)
       logical                :: nc_box_invert = .false.
       integer                :: p4est_log_level = 6
       real                   :: xlim_min = 0
@@ -361,6 +362,11 @@ module mod_input
       real                   :: ylim_max = 0
       real                   :: zlim_min = 0
       real                   :: zlim_max = 0
+      ! Hanging faces: also refine only elements whose bed depth range (m, positive down,
+      ! from the initial conditions) meets [nc_depth_band(1), nc_depth_band(2)], e.g. a
+      ! band around an outcrop; off when nc_depth_band(2) <= 0. Combined with the box
+      ! (xlim/ylim/zlim, nc_box_invert) when a box is given (any limit nonzero).
+      real, dimension(2)     :: nc_depth_band = (/ 0.0, 0.0 /)
       integer, dimension(10) :: amr_indicator_variables = 0
       real, dimension(2)     :: amr_smoothness_limits = (/ 2.0, 3.0/)
       real, dimension(2)     :: amr_max_min_lim = (/ 1e-1, 1e-6/)
@@ -502,7 +508,7 @@ module mod_input
          lread_external_grid, lsector_mesh_external, lico_mesh_external, &
          is_non_conforming_flg, &
          p4est_log_level, &
-         xlim_min, xlim_max, ylim_min, ylim_max, zlim_min, zlim_max, &
+         xlim_min, xlim_max, ylim_min, ylim_max, zlim_min, zlim_max, nc_depth_band, max_mesh_lvl, &
          amr_indicator_variables, &
          amr_smoothness_limits, &
          amr_max_min_lim, &
@@ -756,6 +762,7 @@ module mod_input
       inp%ylim_max                       = ylim_max
       inp%zlim_min                       = zlim_min
       inp%zlim_max                       = zlim_max
+      inp%nc_depth_band                  = nc_depth_band
       inp%amr_indicator_variables        = amr_indicator_variables
       inp%amr_smoothness_limits          = amr_smoothness_limits
       inp%amr_max_min_lim                = amr_max_min_lim

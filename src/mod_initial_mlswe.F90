@@ -92,13 +92,24 @@ module mod_initial_mlswe
 
                 do iquad = 1, b%nq
 
-                    il = mf%imapl_q(1,iquad,jquad,iface)
-                    jl = mf%imapl_q(2,iquad,jquad,iface)
-                    kl = mf%imapl_q(3,iquad,jquad,iface)
+                    if (mf%face_half(iface) > 0) then
+                        ! half face: coarse-side nodes at the child's quadrature points
+                        zbot_face(1,iquad,iface) = 0.0
+                        do n = 1, b%ngl
+                            I1 = G%intma(mf%imapl(1,n,1,iface), mf%imapl(2,n,1,iface), &
+                                         mf%imapl(3,n,1,iface), el)
+                            zbot_face(1,iquad,iface) = zbot_face(1,iquad,iface) + &
+                                mf%psiq_face(n,iquad,mf%face_half(iface)) * zbot_df(I1)
+                        end do
+                    else
+                        il = mf%imapl_q(1,iquad,jquad,iface)
+                        jl = mf%imapl_q(2,iquad,jquad,iface)
+                        kl = mf%imapl_q(3,iquad,jquad,iface)
 
-                    I1 = G%intma_dg_quad(il,jl,kl,el)
+                        I1 = G%intma_dg_quad(il,jl,kl,el)
 
-                    zbot_face(1,iquad,iface) = zbot(I1)
+                        zbot_face(1,iquad,iface) = zbot(I1)
+                    end if
 
                     if(er > 0) then
 
@@ -141,6 +152,8 @@ module mod_initial_mlswe
         real :: hi
 
         pbprime_df_face = 0.0
+        ! no faces yet: initial conditions evaluated for the bed only (mod_initial_bed)
+        if (.not. allocated(mf%imapl)) return
 
         do iface = 1, G%nface
 
