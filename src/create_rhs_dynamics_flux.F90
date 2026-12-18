@@ -9,6 +9,7 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
    use mod_initial,   only: initial
    use mod_ref,       only: mref
    use mod_constants, only: gravity
+   use mod_mpi_face_gather, only: mpi_face_gather_setup, mpi_face_add_btp, btp_mpi_buf
 
    implicit none
 
@@ -32,6 +33,7 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
    real, dimension(inp%nlayers+1) :: pprime_l, pprime_r
    real :: H_bcl_ql, H_bcl_qr, H_bcl_q, flux_pb, flux_u, flux_v, flux_w, fxl, fxr
    real :: oe2_Hql, oe2_Hqr
+   real :: wqh, r1, r2, r3, r4
    real :: flux_edge_x, flux_edge_y, flux_edge_z
    real, dimension(3) :: Qu_ql, Qu_qr, Qv_ql, Qv_qr, Qw_ql, Qw_qr
    integer :: nq_f, ngl_f, nlayers_f, nvarb_f, bcl_stride_f, pb_idx_f
@@ -48,6 +50,10 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
    pb_idx_f     = inp%nvar_btp + 1    ! pbprime after the momentum block
    has_w        = (inp%nvar_btp == 5) ! sphere: w carried
 
+   ! Each face stores its contribution to its nodes in btp_mpi_buf; mpi_face_add_btp
+   ! then adds them at each node in a fixed order (no atomics: reproducible runs)
+   call mpi_face_gather_setup(G, b, mf, ref, inp%nlayers)
+
    ! One gang per MPI face, vector over iquad
    !$acc parallel loop async(1) gang private(iface, el, flux) &
    !$acc    present(G%face, G%intma, mf%normal_vector_q, mf%jac_faceq, mf%imapl, &
@@ -55,7 +61,7 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
    !$acc            btp%btp_mass_flux_face_ave, btp%H_face_ave, &
    !$acc            btp%Qu_face_ave, btp%Qv_face_ave, btp%Qw_face_ave, btp%ope_face_ave, &
    !$acc            btp%ope2_face_ave, btp%one_plus_eta_edge_2_ave, btp%uvb_face_ave, &
-   !$acc            ref%face_pack_list) &
+   !$acc            ref%face_pack_list, btp_mpi_buf) &
    !$acc    firstprivate(nq_f, ngl_f, nlayers_f, nboun_valid, nvarb_f, bcl_stride_f, pb_idx_f, has_w)
    do kk = 1, nboun_valid
       iface = ref%face_pack_list(kk)
@@ -234,36 +240,34 @@ subroutine create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
 
       end do ! iquad pass 1
 
-      ! Store RHS
-      !$acc loop vector
-      do iquad = 1, nq_f
-         wq      = mf%jac_faceq(iquad,1,iface)
-         flux_pb = flux(1,iquad)
-         flux_u  = flux(2,iquad)
-         flux_v  = flux(3,iquad)
-         flux_w  = flux(4,iquad)
+      ! Contribution of this face to each of its nodes, quad points in order
+      !$acc loop vector private(wqh, r1, r2, r3, r4)
+      do n = 1, ngl_f
+         r1 = 0.0
+         r2 = 0.0
+         r3 = 0.0
+         r4 = 0.0
+
          !$acc loop seq
-         do n = 1, ngl_f
-            hi = b%psiq(n,iquad)
-            il = mf%imapl(1,n,1,iface)
-            jl = mf%imapl(2,n,1,iface)
-            kl = mf%imapl(3,n,1,iface)
-            I  = G%intma(il,jl,kl,el)
-            !$acc atomic update
-            rhs(1,I) = rhs(1,I) - wq*hi*flux_pb
-            !$acc atomic update
-            rhs(2,I) = rhs(2,I) - wq*hi*flux_u
-            !$acc atomic update
-            rhs(3,I) = rhs(3,I) - wq*hi*flux_v
-            if (has_w) then
-               !$acc atomic update
-               rhs(4,I) = rhs(4,I) - wq*hi*flux_w
-            end if
+         do iquad = 1, nq_f
+            wqh = mf%jac_faceq(iquad,1,iface) * b%psiq(n,iquad)
+            r1  = r1 + wqh*flux(1,iquad)
+            r2  = r2 + wqh*flux(2,iquad)
+            r3  = r3 + wqh*flux(3,iquad)
+            if (has_w) r4 = r4 + wqh*flux(4,iquad)
          end do
-      end do ! iquad pass 2
+
+         btp_mpi_buf(1,n,kk) = r1
+         btp_mpi_buf(2,n,kk) = r2
+         btp_mpi_buf(3,n,kk) = r3
+         btp_mpi_buf(4,n,kk) = r4
+      end do ! n pass 2
 
    end do
    !$acc end parallel loop
+
+   ! Add to the nodes: xi-face, then eta-face
+   call mpi_face_add_btp(G%npoin, inp%nvar_btp-1, ngl_f, has_w, rhs)
 
 end subroutine create_nbhs_face_df
 
@@ -979,6 +983,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    use mod_ref,       only: mref
    use mod_constants, only: gravity
    use mod_bcl_dissipation, only: internal_wave_diss
+   use mod_mpi_face_gather, only: mpi_face_gather_setup, mpi_face_add_bcl, bcl_mpi_buf
 
    implicit none
 
@@ -1025,6 +1030,10 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    bd_factor     = inp%bcl_diss_fac
    bd_dry        = inp%dry_cutoff
 
+   ! Each face stores its contribution to its nodes in bcl_mpi_buf; mpi_face_add_bcl
+   ! then adds them in a fixed order (no atomics, run-to-run reproducible)
+   call mpi_face_gather_setup(G, b, mf, ref, inp%nlayers)
+
    !$acc data present(ref%face_pack_list, G%face, G%intma,                        &
    !$acc              mf%imapl, mf%normal_vector_q, mf%jac_faceq,                 &
    !$acc              b%psiq,                                                       &
@@ -1033,7 +1042,7 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    !$acc              btp%btp_mass_flux_face_ave, btp%Qu_face_ave, btp%Qv_face_ave,&
    !$acc              btp%Qw_face_ave,                                             &
    !$acc              init%alpha_mlswe, init%zbot_face,                            &
-   !$acc              q_send_bcl, q_recv_bcl, rhs)
+   !$acc              q_send_bcl, q_recv_bcl, bcl_mpi_buf)
 
    !$acc parallel loop gang                                                         &
    !$acc   private(ql, qr, alpha_over_g, g_over_alpha,                             &
@@ -1054,6 +1063,17 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
 
       iface = ref%face_pack_list(kk)
       el    = G%face(7, iface)
+
+      !$acc loop seq
+      do k = 1, nlayers_f
+         !$acc loop seq
+         do n = 1, ngl_f
+            bcl_mpi_buf(1,n,k,kk) = 0.0
+            bcl_mpi_buf(2,n,k,kk) = 0.0
+            bcl_mpi_buf(3,n,k,kk) = 0.0
+            bcl_mpi_buf(4,n,k,kk) = 0.0
+         end do
+      end do
 
       !$acc loop seq
       do k = 1, nlayers_f
@@ -1289,18 +1309,10 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
             !$acc loop seq
             do n = 1, ngl_f
                hi = b%psiq(n,iquad)
-               il = mf%imapl(1,n,1,iface)
-               jl = mf%imapl(2,n,1,iface)
-               kl = mf%imapl(3,n,1,iface)
-               I  = G%intma(il,jl,kl,el)
-               !$acc atomic update
-               rhs(1,I,k) = rhs(1,I,k) - wq*hi*flux
-               !$acc atomic update
-               rhs(2,I,k) = rhs(2,I,k) - wq*hi*flux_x
-               !$acc atomic update
-               rhs(3,I,k) = rhs(3,I,k) - wq*hi*flux_y
-               !$acc atomic update
-               rhs(4,I,k) = rhs(4,I,k) - wq*hi*flux_z
+               bcl_mpi_buf(1,n,k,kk) = bcl_mpi_buf(1,n,k,kk) + wq*hi*flux
+               bcl_mpi_buf(2,n,k,kk) = bcl_mpi_buf(2,n,k,kk) + wq*hi*flux_x
+               bcl_mpi_buf(3,n,k,kk) = bcl_mpi_buf(3,n,k,kk) + wq*hi*flux_y
+               bcl_mpi_buf(4,n,k,kk) = bcl_mpi_buf(4,n,k,kk) + wq*hi*flux_z
             end do
          end do
 
@@ -1309,6 +1321,9 @@ subroutine create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, 
    end do  ! kk
    !$acc end parallel loop
    !$acc end data
+
+   ! Add to the nodes: xi-face, then eta-face
+   call mpi_face_add_bcl(G%npoin, inp%nvar_bcl, inp%nlayers, b%ngl, rhs)
 
 end subroutine create_nbhs_face_bcl_sphere
 
@@ -1516,6 +1531,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    use mod_ref,       only: mref
    use mod_constants, only: gravity
    use mod_bcl_dissipation, only: internal_wave_diss
+   use mod_mpi_face_gather, only: mpi_face_gather_setup, mpi_face_add_continuity, cont_mpi_buf
 
    implicit none
 
@@ -1558,11 +1574,15 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    bd_factor     = inp%bcl_diss_fac
    bd_dry        = inp%dry_cutoff
 
+   ! Each face stores its contribution to its nodes in cont_mpi_buf; mpi_face_add_continuity
+   ! then adds them in a fixed order (no atomics, run-to-run reproducible)
+   call mpi_face_gather_setup(G, b, mf, ref, inp%nlayers)
+
    ! kk: packed MPI face list (ref%face_pack_list), as q_send/q_recv were packed
    !$acc data present(ref%face_pack_list, G%face, G%intma,                     &
    !$acc               mf%imapl, mf%normal_vector_q, mf%jac_faceq, b%psiq,     &
    !$acc               init%alpha_mlswe, btp%ope_face_ave, btp%uvb_face_ave,   &
-   !$acc               btp%btp_mass_flux_face_ave, q_send, q_recv, rhs)
+   !$acc               btp%btp_mass_flux_face_ave, q_send, q_recv, cont_mpi_buf)
 
    !$acc parallel loop gang                                                    &
    !$acc   private(ql, qr, qbl, qbr, dp_flux, dp_lr, dp_deficit, g_over_alpha, &
@@ -1684,6 +1704,12 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
 
       !$acc loop seq
       do k = 1, nlayers_f
+
+         !$acc loop seq
+         do n = 1, ngl_f
+            cont_mpi_buf(n,k,kk) = 0.0
+         end do
+
          !$acc loop seq
          do iquad = 1, nq_f
 
@@ -1697,13 +1723,7 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
             !$acc loop seq
             do n = 1, ngl_f
                hi = b%psiq(n,iquad)
-               il = mf%imapl(1,n,1,iface)
-               jl = mf%imapl(2,n,1,iface)
-               kl = mf%imapl(3,n,1,iface)
-               I = G%intma(il,jl,kl,el)
-
-               !$acc atomic update
-               rhs(I,k) = rhs(I,k) - wq*hi*flux
+               cont_mpi_buf(n,k,kk) = cont_mpi_buf(n,k,kk) + wq*hi*flux
             end do
          end do
       end do
@@ -1711,6 +1731,9 @@ subroutine create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, 
    end do !kk
    !$acc end parallel loop
    !$acc end data
+
+   ! Add to the nodes: xi-face, then eta-face
+   call mpi_face_add_continuity(G%npoin, inp%nlayers, b%ngl, rhs)
 
 end subroutine create_nbhs_face_bcl_continuity_sphere
 

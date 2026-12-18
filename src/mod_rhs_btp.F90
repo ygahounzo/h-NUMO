@@ -1,7 +1,30 @@
 module mod_rhs_btp
 
    implicit none
-   public :: create_rhs_btp
+   public :: create_rhs_btp, btp_face_bcl_traces_gpu, btp_rk_stage_set
+
+   ! Nodal barotropic velocity (pb u)/pb on the device, GPU path only: computed
+   ! once per sub-step so the interpolation kernels do not divide per point
+   real, allocatable, dimension(:,:), private :: u_nod
+
+   ! Baroclinic traces at the face quad points, GPU path only: fixed over the sub-steps,
+   ! so built once per call of the sub-step driver (btp_face_bcl_traces_gpu).
+   ! (ifq, c): c = v + 4*(k-1) + 4*nlayers*(s-1) for v = p, u, v, w of layer k on side s
+   ! (dry floor and wall conditions applied); c = 8*nlayers + s: H_bcl of side s
+   real, allocatable, dimension(:,:), private :: face_bcl
+
+   ! Face terms without atomics, GPU path only: the face kernel stores each face node's
+   ! projected flux in face_proj(1:4,n,iface); the volume kernel B2 adds them at each node
+   ! in a fixed order, xi-face then eta-face (face_gather(1:2,I): n + ngl*(iface-1),
+   ! negative on the left side (subtracted), positive on the right (added), 0 if none)
+   real,    allocatable, dimension(:,:,:), private :: face_proj
+   integer, allocatable, dimension(:,:),   private :: face_gather
+
+   ! SSPRK stage done inside B2 (standard GPU solver, no MPI faces, no viscosity), set by
+   ! btp_rk_stage_set before each create_rhs_btp: B2 updates qb_df instead of storing rhs_btp
+   logical, private :: rk_fused = .false.
+   logical, private :: rk_q0, rk_q2, rk_save0, rk_save2
+   real,    private :: rk_a0, rk_a1, rk_a2, rk_dtt, rk_wst
 
 contains
 
@@ -41,8 +64,8 @@ contains
       type(tensor_CS),        intent(in)    :: tsp
 
       real, dimension(inp%nvar_btp-1,G%npoin),             intent(out) :: rhs_btp
-      real, dimension(inp%nvar_btp,G%npoin),               intent(in)  :: qb_df
-      real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers),   intent(in)  :: qprime_df
+      real, dimension(inp%nvar_btp,G%npoin),               intent(inout) :: qb_df  ! updated when rk_fused
+      real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers),   intent(in)    :: qprime_df
 
       ! 1. MPI halo exchange
       if (par%num_nbh > 0) &
@@ -50,8 +73,18 @@ contains
 
       ! 2. Volume terms, 3. local face fluxes
       if (inp%lgpu_kernels) then
-         call create_rhs_btp_volume_qdf_qp_gpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
-         call create_btp_fluxes_qdf_gpu(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
+         if (.not. allocated(u_nod)) then
+            allocate(u_nod(inp%nvar_btp-2, G%npoin))
+            !$acc enter data create(u_nod)
+         end if
+
+         if (.not. allocated(face_gather)) call btp_face_gather_setup(G, b, mf)
+
+         call btp_nodal_velocity_gpu(G, inp, qb_df, u_nod)
+
+         ! Face fluxes first (stored in face_proj); the volume kernel adds them per node
+         call create_btp_fluxes_qdf_gpu(G, b, inp, mf, init, btp, qb_df, u_nod, qprime_df)
+         call create_rhs_btp_volume_qdf_qp_gpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df, u_nod)
       else
          call create_rhs_btp_volume_qdf_qp(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
          call create_btp_fluxes_qdf(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
@@ -63,6 +96,63 @@ contains
       ! M^-1 is applied in the SSPRK update
 
    end subroutine create_rhs_btp
+
+   !===========================================================================
+   subroutine btp_rk_stage_set(fused, a0, a1, a2, dtt, use_q0, use_q2, save0, save2, wst)
+      !===========================================================================
+      !  SSPRK stage coefficients for the update done in the volume kernel B2
+      !  (ti_barotropic_ssprk_mlswe; fused = .false.: B2 stores rhs_btp instead)
+      !===========================================================================
+      implicit none
+
+      logical, intent(in) :: fused, use_q0, use_q2, save0, save2
+      real,    intent(in) :: a0, a1, a2, dtt, wst
+
+      rk_fused = fused
+      rk_a0    = a0
+      rk_a1    = a1
+      rk_a2    = a2
+      rk_dtt   = dtt
+      rk_wst   = wst
+      rk_q0    = use_q0
+      rk_q2    = use_q2
+      rk_save0 = save0
+      rk_save2 = save2
+
+   end subroutine btp_rk_stage_set
+
+   !===========================================================================
+   subroutine btp_nodal_velocity_gpu(G, inp, qb_df, u_nod)
+      !===========================================================================
+      !  Nodal barotropic velocity u = (pb u)/pb, as the CPU path forms it.
+      !===========================================================================
+      use mod_grid,  only: grid
+      use mod_input, only: input
+
+      implicit none
+
+      type(grid),  intent(in) :: G
+      type(input), intent(in) :: inp
+
+      real, dimension(inp%nvar_btp,G%npoin),   intent(in)  :: qb_df
+      real, dimension(inp%nvar_btp-2,G%npoin), intent(out) :: u_nod
+
+      integer :: I, npoin_l
+      logical :: has_w
+
+      npoin_l = G%npoin
+      has_w   = (inp%nvar_btp == 5)
+
+      !$acc parallel loop async(1) gang vector present(qb_df, u_nod) firstprivate(npoin_l, has_w)
+      do I = 1, npoin_l
+         u_nod(1, I) = qb_df(3, I) / qb_df(1, I)
+         u_nod(2, I) = qb_df(4, I) / qb_df(1, I)
+
+         if (has_w) u_nod(3, I) = qb_df(5, I) / qb_df(1, I)
+      end do
+      !$acc end parallel loop
+
+   end subroutine btp_nodal_velocity_gpu
 
 
    subroutine create_rhs_btp_volume_qdf(G, b, inp, init, btp, tsp, rhs_btp, qb_df)
@@ -268,7 +358,7 @@ contains
 
    end subroutine create_rhs_btp_volume_qdf
 
-   subroutine create_rhs_btp_volume_qdf_qp_gpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df)
+   subroutine create_rhs_btp_volume_qdf_qp_gpu(G, b, inp, init, btp, tsp, mt, rhs_btp, qb_df, u_nod)
       !===========================================================================
       !  Barotropic volume term (GPU), four kernels:
       !    A0) interpolate qb_df along xi;  A) eta pass and physics at each quad point,
@@ -296,11 +386,12 @@ contains
       type(tensor_CS), intent(in)    :: tsp
       type(metrics),   intent(in)    :: mt
 
-      real, dimension(inp%nvar_btp,G%npoin),   intent(in)  :: qb_df
+      real, dimension(inp%nvar_btp,G%npoin),   intent(inout) :: qb_df  ! SSPRK update in B2 when rk_fused
+      real, dimension(inp%nvar_btp-2,G%npoin), intent(in)  :: u_nod
       real, dimension(inp%nvar_btp-1,G%npoin), intent(out) :: rhs_btp
 
       real :: sc_x, sc_y, sc_z, Hq, qu, quv, qvu, qv, quz, qvz, qwu, qwv, qw, H_b
-      real :: wq, hi, hp, tb_u, tb_v, tb_w, ope, ope2
+      real :: wq, hi, tb_u, tb_v, tb_w, ope, ope2
       real :: dp, dpp, udp, vdp, wdp, ub, vb, wb, ubot, vbot, wbot, spd, pbq
       real :: pp_k, up_k, vp_k, wp_k
       real :: sum_up2, sum_uv, sum_vu, sum_vp2, sum_uw, sum_vw, sum_ww, sum_wu, sum_wv
@@ -308,8 +399,12 @@ contains
       real :: r1, r2, r3, r4
       real :: h_e, h_n
       real :: kx, ky, kz, ex, ey, ez, zx, zy, zz
-      integer :: I, Iq, ip, ie, ijq, Iq0, n, m, iqx, iqy
-      integer :: npts_l, npts_q_l, nelem_l, botfr_l, nglx_l, nqx_l, ngly_l, nqy_l, k, k0
+      integer :: I, Iq, ip, ie, ijq, Iq0, n, m, iqx, iqy, iv
+      integer :: npts_l, npts_q_l, nelem_l, botfr_l, nglx_l, nqx_l, ngly_l, nqy_l, k, k0, nqe_l, nne_l
+      integer :: l, fi, iqf, ifc, ngl_l, nvarb_l
+      real    :: qnew, nx, ny, nz, unl
+      real    :: a0_l, a1_l, a2_l, dtt_l, wst_l
+      logical :: fused_l, q0_l, q2_l, save0_l, save2_l
       real    :: a1, a2, a3, a4, b1, b2, b3, b4, py, dpy, px, dpx
       real    :: cd_l, alpha_bot_l
       logical :: has_w, ape_l
@@ -322,13 +417,33 @@ contains
       ngly_l      = b%ngly
       nqy_l       = b%nqy
       botfr_l     = inp%botfr
+      nqe_l       = b%nqx * b%nqy * b%nqz   ! quad points per element: Iq = (ie-1)*nqe + (iqy-1)*nqx + iqx
+
+      ! DG node index G%intma(n,m,1,ie) = (ie-1)*nne + (m-1)*nglx + n (mod_grid intma_dg;
+      ! CG is refused in mod_input)
+      nne_l       = b%nglx * b%ngly * b%nglz
+      ngl_l       = b%ngl
+      nvarb_l     = inp%nvar_btp
+
+      ! SSPRK stage (btp_rk_stage_set)
+      fused_l = rk_fused
+      a0_l    = rk_a0
+      a1_l    = rk_a1
+      a2_l    = rk_a2
+      dtt_l   = rk_dtt
+      wst_l   = rk_wst
+      q0_l    = rk_q0
+      q2_l    = rk_q2
+      save0_l = rk_save0
+      save2_l = rk_save2
+
       cd_l        = real(inp%cd_mlswe)
       alpha_bot_l = real(init%alpha_mlswe(inp%nlayers))
       has_w       = (inp%nvar_btp == 5) ! sphere: w carried
       ape_l       = ape_on              ! Chen APE
 
       !$acc data present(init, tsp, btp, G%intma, G%intma_dg_quad, ape_force_btp,   &
-      !$acc               rhs_btp, qb_df,                                            &
+      !$acc               rhs_btp, qb_df, u_nod,                                     &
       !$acc               init%grad_zbot_quad, init%tau_wind, tsp%psih,             &
       !$acc               tsp%dpsidx, tsp%dpsidy, tsp%dpsidz,                       &
       !$acc               tsp%dpsidz_x, tsp%dpsidz_y, tsp%dpsidz_z,                &
@@ -342,29 +457,32 @@ contains
       !$acc               btp%tau_bot_ave, btp%H_ave, btp%Qu_ave,                   &
       !$acc               btp%Qv_ave, btp%Qw_ave, btp%ope_ave,                     &
       !$acc               btp%uvb_ave, btp%btp_mass_flux_ave, btp%ope2_ave,        &
-      !$acc               btp%bcl_H, btp%bcl_flux, btp%bcl_btp_flux, btp%pbq)
+      !$acc               btp%bcl_H, btp%bcl_flux, btp%bcl_btp_flux, btp%pbq,       &
+      !$acc               face_proj, face_gather,                                    &
+      !$acc               btp%qb0_df, btp%qb2_df, btp%ope2_ave_df, mt%massinv,       &
+      !$acc               init%pbprime_df, init%kvector)
 
       ! Thickness check (off: host sync each substep)
       ! call check_btp_thickness(b, G, inp, qb_df, 'create_rhs_btp_volume_qdf_qp_gpu')
 
       ! Kernel A0: interpolate qb_df along xi
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
-      !$acc   firstprivate(nelem_l, nglx_l, ngly_l, nqx_l, has_w)                    &
-      !$acc   private(Iq0, I, n, k, hi, hp, dp, dpp, ub, vb, wb)
+      !$acc   firstprivate(nelem_l, nglx_l, ngly_l, nqx_l, nne_l, has_w)             &
+      !$acc   private(Iq0, I, n, k, hi, dp, dpp, ub, vb, wb)
       do ie = 1, nelem_l
          do m = 1, ngly_l
             do iqx = 1, nqx_l
                dp = 0.0;  dpp = 0.0;  ub = 0.0;  vb = 0.0;  wb = 0.0
                !$acc loop seq
                do n = 1, nglx_l
-                  I   = G%intma(n, m, 1, ie)
+                  I   = n + (m - 1)*nglx_l + (ie - 1)*nne_l
                   hi  = b%psiqx(n, iqx)
-                  hp  = hi / qb_df(1, I)
                   dp  = dp  + hi * qb_df(1, I)
                   dpp = dpp + hi * qb_df(2, I)
-                  ub  = ub  + hp * qb_df(3, I)
-                  vb  = vb  + hp * qb_df(4, I)
-                  if (has_w) wb = wb + hp * qb_df(5, I)
+                  ub  = ub  + hi * u_nod(1, I)
+                  vb  = vb  + hi * u_nod(2, I)
+
+                  if (has_w) wb = wb + hi * u_nod(3, I)
                end do
                k = iqx + (m - 1)*nqx_l + (ie - 1)*nqx_l*ngly_l
                btp%qb_T(k, 1) = dp
@@ -380,7 +498,7 @@ contains
       ! Kernel A: physics at each quad point
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
       !$acc   firstprivate(nelem_l, botfr_l, cd_l, alpha_bot_l, has_w, ape_l,      &
-      !$acc                ngly_l, nqx_l, nqy_l)                                    &
+      !$acc                ngly_l, nqx_l, nqy_l, nqe_l)                             &
       !$acc   private(Iq, Iq0, dp, dpp, udp, vdp, wdp, pbq, H_b, Hq, wq, ub, vb, wb, &
       !$acc           ubot, vbot, wbot, spd, tb_u, tb_v, tb_w,                    &
       !$acc           cfx, cfy, cfz, sc_x, sc_y, sc_z, ope, ope2,                 &
@@ -394,7 +512,7 @@ contains
          do iqy = 1, nqy_l
          do iqx = 1, nqx_l
 
-            Iq  = G%intma_dg_quad(iqx, iqy, 1, ie)
+            Iq  = iqx + (iqy - 1)*nqx_l + (ie - 1)*nqe_l
 
             dp = 0.0;  dpp = 0.0;  ub = 0.0;  vb = 0.0;  wb = 0.0
 
@@ -551,8 +669,8 @@ contains
 
       ! Kernel B1: eta pass of the projection
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
-      !$acc   firstprivate(nelem_l, ngly_l, nqx_l, nqy_l, has_w)                     &
-      !$acc   private(Iq, ijq, k, iqy, py, dpy, a1, a2, a3, a4, b1, b2, b3, b4)
+      !$acc   firstprivate(nelem_l, ngly_l, nqx_l, nqy_l, nqe_l, has_w)              &
+      !$acc   private(Iq, k, iqy, py, dpy, a1, a2, a3, a4, b1, b2, b3, b4)
       do ie = 1, nelem_l
          do m = 1, ngly_l
             do iqx = 1, nqx_l
@@ -560,8 +678,7 @@ contains
                b1 = 0.0;  b2 = 0.0;  b3 = 0.0;  b4 = 0.0
                !$acc loop seq
                do iqy = 1, nqy_l
-                  ijq = iqx + (iqy - 1)*nqx_l
-                  Iq  = tsp%indexq_e(ijq, ie)
+                  Iq  = iqx + (iqy - 1)*nqx_l + (ie - 1)*nqe_l
                   py  = b%psiqy(m, iqy)
                   dpy = b%dpsiqy(m, iqy)
                   a1 = a1 + py*btp%F_vol(Iq,1,1) + dpy*btp%F_vol(Iq,1,3)
@@ -587,12 +704,15 @@ contains
 
       ! Kernel B2: xi pass
       !$acc parallel loop async(1) gang vector collapse(3)                                   &
-      !$acc   firstprivate(nelem_l, nglx_l, nqx_l, ngly_l, has_w)                    &
-      !$acc   private(I, k, k0, iqx, px, dpx, r1, r2, r3, r4)
+      !$acc   firstprivate(nelem_l, nglx_l, nqx_l, ngly_l, nne_l, ngl_l, has_w, nvarb_l, &
+      !$acc                fused_l, a0_l, a1_l, a2_l, dtt_l, wst_l, q0_l, q2_l,         &
+      !$acc                save0_l, save2_l)                                             &
+      !$acc   private(I, k, k0, iqx, px, dpx, r1, r2, r3, r4, l, fi, iqf, ifc,          &
+      !$acc           qnew, nx, ny, nz, unl, iv)
       do ie = 1, nelem_l
          do m = 1, ngly_l
          do n = 1, nglx_l
-            I  = G%intma(n, m, 1, ie)
+            I  = n + (m - 1)*nglx_l + (ie - 1)*nne_l
             k0 = (m - 1)*nqx_l + (ie - 1)*nqx_l*ngly_l
             r1 = 0.0;  r2 = 0.0;  r3 = 0.0;  r4 = 0.0
             !$acc loop seq
@@ -605,10 +725,92 @@ contains
                r3 = r3 + px*btp%qb_T(k,5) + dpx*btp%qb_T(k,6)
                if (has_w) r4 = r4 + px*btp%qb_T(k,7) + dpx*btp%qb_T(k,8)
             end do
-            rhs_btp(1, I) = r1
-            rhs_btp(2, I) = r2
-            rhs_btp(3, I) = r3
-            if (has_w) rhs_btp(4, I) = r4
+
+            ! Face terms (create_btp_fluxes_qdf_gpu): xi-face, then eta-face
+            !$acc loop seq
+            do l = 1, 2
+               fi = face_gather(l, I)
+
+               if (fi /= 0) then
+                  iqf = mod(abs(fi) - 1, ngl_l) + 1
+                  ifc = (abs(fi) - 1)/ngl_l + 1
+
+                  if (fi < 0) then
+                     r1 = r1 - face_proj(1, iqf, ifc)
+                     r2 = r2 - face_proj(2, iqf, ifc)
+                     r3 = r3 - face_proj(3, iqf, ifc)
+                     if (has_w) r4 = r4 - face_proj(4, iqf, ifc)
+                  else
+                     r1 = r1 + face_proj(1, iqf, ifc)
+                     r2 = r2 + face_proj(2, iqf, ifc)
+                     r3 = r3 + face_proj(3, iqf, ifc)
+                     if (has_w) r4 = r4 + face_proj(4, iqf, ifc)
+                  end if
+               end if
+            end do
+
+            if (.not. fused_l) then
+               rhs_btp(1, I) = r1
+               rhs_btp(2, I) = r2
+               rhs_btp(3, I) = r3
+               if (has_w) rhs_btp(4, I) = r4
+            else
+               ! SSPRK update of the node, as in ti_barotropic_ssprk_mlswe (no viscosity,
+               ! no eta_cor source, no uvb_ave_df: collocated solver only)
+
+               ! Stage-start states: qb0 at stage 1, qb2 (after stage 2) at stage 3
+               if (save0_l) then
+                  !$acc loop seq
+                  do iv = 1, nvarb_l
+                     btp%qb0_df(iv,I) = qb_df(iv,I)
+                  end do
+               end if
+
+               if (save2_l) then
+                  !$acc loop seq
+                  do iv = 1, nvarb_l
+                     btp%qb2_df(iv,I) = qb_df(iv,I)
+                  end do
+               end if
+
+               btp%ope2_ave_df(I) = btp%ope2_ave_df(I) + wst_l*(1.0 + qb_df(2,I)/init%pbprime_df(I))**2
+
+               ! Momentum components u, v (, w)
+               qnew = a1_l*qb_df(3,I)
+               if (q0_l) qnew = a0_l*btp%qb0_df(3,I) + qnew
+               if (q2_l) qnew = qnew + a2_l*btp%qb2_df(3,I)
+               qb_df(3,I) = qnew + dtt_l * (mt%massinv(I) * r2)
+
+               qnew = a1_l*qb_df(4,I)
+               if (q0_l) qnew = a0_l*btp%qb0_df(4,I) + qnew
+               if (q2_l) qnew = qnew + a2_l*btp%qb2_df(4,I)
+               qb_df(4,I) = qnew + dtt_l * (mt%massinv(I) * r3)
+
+               if (has_w) then
+                  qnew = a1_l*qb_df(5,I)
+                  if (q0_l) qnew = a0_l*btp%qb0_df(5,I) + qnew
+                  if (q2_l) qnew = qnew + a2_l*btp%qb2_df(5,I)
+                  qb_df(5,I) = qnew + dtt_l * (mt%massinv(I) * r4)
+               end if
+
+               ! Mass
+               qnew = a1_l*qb_df(2,I)
+               if (q0_l) qnew = a0_l*btp%qb0_df(2,I) + qnew
+               if (q2_l) qnew = qnew + a2_l*btp%qb2_df(2,I)
+               qb_df(2,I) = qnew + dtt_l * (mt%massinv(I) * r1)
+               qb_df(1,I) = qb_df(2,I) + init%pbprime_df(I)
+
+               ! Sphere: remove the radial momentum
+               if (has_w) then
+                  nx  = init%kvector(1,I)
+                  ny  = init%kvector(2,I)
+                  nz  = init%kvector(3,I)
+                  unl = qb_df(3,I)*nx + qb_df(4,I)*ny + qb_df(5,I)*nz
+                  qb_df(3,I) = qb_df(3,I) - unl*nx
+                  qb_df(4,I) = qb_df(4,I) - unl*ny
+                  qb_df(5,I) = qb_df(5,I) - unl*nz
+               end if
+            end if
          end do
          end do
       end do
@@ -878,10 +1080,229 @@ contains
 
    end subroutine create_rhs_btp_volume_qdf_qp
 
-   subroutine create_btp_fluxes_qdf_gpu(G, b, inp, mf, init, btp, rhs_btp, qb, qprime_df)
+   subroutine btp_face_gather_setup(G, b, mf)
+      !===========================================================================
+      !  Gather table of the barotropic face terms (once): for each node, the face node
+      !  of its xi-face (local faces 5, 6; slot 1) and eta-face (slot 2), as
+      !  n + ngl*(iface-1), negative on the left side and positive on the right.
+      !  MPI faces (face_type 2) are added by btp_create_postcommunicator.
+      !===========================================================================
+      use mod_basis, only: basis
+      use mod_grid,  only: grid
+      use mod_face,  only: face_CS
+
+      implicit none
+
+      type(grid),    intent(in) :: G
+      type(basis),   intent(in) :: b
+      type(face_CS), intent(in) :: mf
+
+      integer :: iface, n, I, lface, slot, idx
+
+      allocate(face_gather(2, G%npoin), face_proj(4, b%ngl, G%nface))
+      face_gather = 0
+      face_proj   = 0.0
+
+      do iface = 1, G%nface
+
+         if (G%face_type(iface) == 2) cycle
+
+         do n = 1, b%ngl
+
+            idx = n + b%ngl*(iface - 1)
+
+            ! Left element
+            lface = G%face(5, iface)
+            slot  = 2
+            if (lface == 5 .or. lface == 6) slot = 1
+
+            I = mf%face_I(n, 1, iface)
+            if (face_gather(slot, I) /= 0) error stop "btp_face_gather_setup: node set twice"
+            face_gather(slot, I) = -idx
+
+            ! Right element
+            if (G%face(8, iface) > 0) then
+               lface = G%face(6, iface)
+               slot  = 2
+               if (lface == 5 .or. lface == 6) slot = 1
+
+               I = mf%face_I(n, 2, iface)
+               if (face_gather(slot, I) /= 0) error stop "btp_face_gather_setup: node set twice"
+               face_gather(slot, I) = idx
+            end if
+
+         end do
+      end do
+
+      !$acc enter data copyin(face_gather, face_proj)
+
+   end subroutine btp_face_gather_setup
+
+   subroutine btp_face_bcl_traces_gpu(G, b, inp, mf, init, qprime_df)
+      !===========================================================================
+      !  Baroclinic traces at the face quad points for the barotropic face kernel:
+      !  layer p, u, v, w on both sides (dry floor, wall conditions) and H_bcl of each
+      !  side. qprime_df is fixed over the sub-steps, so this runs once per call of the
+      !  sub-step driver, with the arithmetic of the face kernel it replaces.
+      !===========================================================================
+      use mod_basis,     only: basis
+      use mod_grid,      only: grid
+      use mod_face,      only: face_CS
+      use mod_initial,   only: initial
+      use mod_constants, only: gravity
+      use mod_input,     only: input
+
+      implicit none
+
+      type(grid),    intent(in) :: G
+      type(basis),   intent(in) :: b
+      type(input),   intent(in) :: inp
+      type(face_CS), intent(in) :: mf
+      type(initial), intent(in) :: init
+
+      real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in) :: qprime_df
+
+      integer :: iface, iquad, ifq, el, er, I, n, k, cl, cr
+      integer :: ngl_f, nq_f, nlayers_f, nface_f
+      real    :: hi, nxl, nyl, nzl, un, dry_cutoff_f
+      real    :: pkl, pkr, ukl, ukr, vkl, vkr, wkl, wkr
+      real    :: H_bcl_ql, H_bcl_qr, pprime_lk, pprime_rk, pprime_lk1, pprime_rk1
+      logical :: has_w
+
+      ngl_f        = b%ngl
+      nq_f         = b%nq
+      nlayers_f    = inp%nlayers
+      nface_f      = G%nface
+      dry_cutoff_f = inp%dry_cutoff
+      has_w        = (inp%nvar_btp == 5) ! sphere: w carried
+
+      if (.not. allocated(face_bcl)) then
+         allocate(face_bcl(nface_f*nq_f, 8*nlayers_f + 2))
+         !$acc enter data create(face_bcl)
+      end if
+
+      !$acc parallel loop async(1) gang vector                                               &
+      !$acc   present(qprime_df, G%face, G%face_type, mf%normal_vector_q, mf%face_I,     &
+      !$acc           b%psiq, init%alpha_mlswe, face_bcl)                                 &
+      !$acc   private(iface, iquad, el, er, I, n, k, cl, cr, hi, nxl, nyl, nzl, un,       &
+      !$acc           pkl, pkr, ukl, ukr, vkl, vkr, wkl, wkr,                             &
+      !$acc           H_bcl_ql, H_bcl_qr, pprime_lk, pprime_rk, pprime_lk1, pprime_rk1)    &
+      !$acc   firstprivate(has_w, nlayers_f, ngl_f, nq_f, dry_cutoff_f)
+      do ifq = 1, nface_f*nq_f
+
+         iface = (ifq - 1)/nq_f + 1
+         iquad = ifq - (iface - 1)*nq_f
+
+         if (G%face_type(iface) == 2) cycle
+
+         el = G%face(7, iface)
+         er = G%face(8, iface)
+
+         nxl = mf%normal_vector_q(1, iquad, 1, iface)
+         nyl = mf%normal_vector_q(2, iquad, 1, iface)
+         nzl = mf%normal_vector_q(3, iquad, 1, iface)
+
+         H_bcl_ql  = 0.0
+         H_bcl_qr  = 0.0
+         pprime_lk = 0.0
+         pprime_rk = 0.0
+
+         !$acc loop seq
+         do k = 1, nlayers_f
+
+            pkl = 0.0
+            ukl = 0.0
+            vkl = 0.0
+            wkl = 0.0
+            !$acc loop seq
+            do n = 1, ngl_f
+               hi  = b%psiq(n, iquad)
+               I   = mf%face_I(n,1,iface)
+               pkl = pkl + hi * qprime_df(1, I, k)
+               ukl = ukl + hi * qprime_df(2, I, k)
+               vkl = vkl + hi * qprime_df(3, I, k)
+               if (has_w) wkl = wkl + hi * qprime_df(4, I, k)
+            end do
+
+            if (er > 0) then
+               pkr = 0.0
+               ukr = 0.0
+               vkr = 0.0
+               wkr = 0.0
+               !$acc loop seq
+               do n = 1, ngl_f
+                  hi  = b%psiq(n, iquad)
+                  I   = mf%face_I(n,2,iface)
+                  pkr = pkr + hi * qprime_df(1, I, k)
+                  ukr = ukr + hi * qprime_df(2, I, k)
+                  vkr = vkr + hi * qprime_df(3, I, k)
+                  if (has_w) wkr = wkr + hi * qprime_df(4, I, k)
+               end do
+            else
+               pkr = pkl
+               if (er == -4) then
+                  un  = nxl * ukl + nyl * vkl + nzl * wkl
+                  ukr = ukl - 2.0 * un * nxl
+                  vkr = vkl - 2.0 * un * nyl
+                  if (has_w) wkr = wkl - 2.0 * un * nzl
+               else if (er == -2) then
+                  ukr = -ukl
+                  vkr = -vkl
+                  if (has_w) wkr = -wkl
+               else
+                  ukr = ukl
+                  vkr = vkl
+                  wkr = wkl
+               end if
+            end if
+
+            ! Dry layer: floor thickness, zero velocity
+            if (pkl < (gravity/init%alpha_mlswe(k)) * dry_cutoff_f) then
+               pkl = (gravity/init%alpha_mlswe(k)) * dry_cutoff_f
+               ukl = 0.0
+               vkl = 0.0
+               wkl = 0.0
+            end if
+            if (pkr < (gravity/init%alpha_mlswe(k)) * dry_cutoff_f) then
+               pkr = (gravity/init%alpha_mlswe(k)) * dry_cutoff_f
+               ukr = 0.0
+               vkr = 0.0
+               wkr = 0.0
+            end if
+
+            cl = 4*(k - 1)
+            cr = 4*(k - 1) + 4*nlayers_f
+            face_bcl(ifq, cl + 1) = pkl
+            face_bcl(ifq, cr + 1) = pkr
+            face_bcl(ifq, cl + 2) = ukl
+            face_bcl(ifq, cr + 2) = ukr
+            face_bcl(ifq, cl + 3) = vkl
+            face_bcl(ifq, cr + 3) = vkr
+            face_bcl(ifq, cl + 4) = wkl
+            face_bcl(ifq, cr + 4) = wkr
+
+            pprime_lk1 = pprime_lk + pkl
+            pprime_rk1 = pprime_rk + pkr
+            H_bcl_ql   = H_bcl_ql  + 0.5*init%alpha_mlswe(k) * (pprime_lk1 + pprime_lk) * pkl
+            H_bcl_qr   = H_bcl_qr  + 0.5*init%alpha_mlswe(k) * (pprime_rk1 + pprime_rk) * pkr
+            pprime_lk  = pprime_lk1
+            pprime_rk  = pprime_rk1
+
+         end do  ! k
+
+         face_bcl(ifq, 8*nlayers_f + 1) = H_bcl_ql
+         face_bcl(ifq, 8*nlayers_f + 2) = H_bcl_qr
+
+      end do  ! ifq
+      !$acc end parallel loop
+
+   end subroutine btp_face_bcl_traces_gpu
+
+   subroutine create_btp_fluxes_qdf_gpu(G, b, inp, mf, init, btp, qb, u_nod, qprime_df)
       !===========================================================================
       !  Barotropic face term (GPU): 1. flux per (face, quad point) into flux_face_q;
-      !  2. projection per (face, face node), atomic at corner nodes
+      !  2. projection per (face, face node) into face_proj, added to the nodes by the
+      !  volume kernel B2 (no atomics)
       !===========================================================================
       use mod_basis,     only: basis
       use mod_grid,      only: grid
@@ -900,12 +1321,12 @@ contains
       type(initial), intent(in)    :: init
       type(btp_CS),  intent(inout) :: btp
 
-      real, dimension(inp%nvar_btp-1,G%npoin),             intent(inout) :: rhs_btp
       real, dimension(inp%nvar_btp,G%npoin),               intent(in)    :: qb
+      real, dimension(inp%nvar_btp-2,G%npoin),             intent(in)    :: u_nod
       real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers),   intent(in)    :: qprime_df
 
       integer :: iface, iquad, ifq, ifn, el, er, I, n, k
-      real    :: wq, hi, hp, nxl, nyl, nzl, un
+      real    :: wq, hi, nxl, nyl, nzl, un
       real    :: pbl, pbr, clam, one_eta, one_eta2, half_clam, quarter_clam
       real    :: pU_L, pU_R, half_clam_dqb2, pbpert_edge
       real    :: qbl1, qbl2, qbl3, qbl4, qbl5, qbr1, qbr2, qbr3, qbr4, qbr5
@@ -924,6 +1345,7 @@ contains
       logical :: has_w
 
       integer :: ngl_f, nq_f, nlayers_f, nface_f   ! scalar copies
+      integer :: cl, cr
       real    :: dry_cutoff_f
       ngl_f     = b%ngl
       nq_f      = b%nq
@@ -932,7 +1354,7 @@ contains
       dry_cutoff_f = inp%dry_cutoff
       has_w     = (inp%nvar_btp == 5) ! sphere: w carried
 
-      !$acc data present(btp, rhs_btp, qb, qprime_df,                              &
+      !$acc data present(btp, qb, u_nod, qprime_df, face_proj,                     &
       !$acc               G%face, G%face_type, G%intma,                             &
       !$acc               mf%imapl, mf%imapr, mf%normal_vector_q, mf%jac_faceq,   &
       !$acc               b%psiq,                                                   &
@@ -941,13 +1363,13 @@ contains
       !$acc               btp%btp_mass_flux_face_ave,                               &
       !$acc               btp%Qu_face_ave, btp%Qv_face_ave, btp%Qw_face_ave,       &
       !$acc               btp%one_plus_eta_edge_2_ave,                              &
-      !$acc               btp%uvb_face_ave, btp%flux_face_q, mf%face_I)
+      !$acc               btp%uvb_face_ave, btp%flux_face_q, mf%face_I, face_bcl)
 
       !$acc parallel loop async(1) gang vector                                               &
       !$acc   private(iface, iquad, el, er, I, n, k,                              &
       !$acc           qbl1, qbl2, qbl3, qbl4, qbl5, qbr1, qbr2, qbr3, qbr4, qbr5,  &
       !$acc           pbl, pbr,                                                    &
-      !$acc           nxl, nyl, nzl, wq, hi, hp, un,                               &
+      !$acc           nxl, nyl, nzl, wq, hi, un,                                   &
       !$acc           clam, one_eta, one_eta2, half_clam, quarter_clam,            &
       !$acc           pU_L, pU_R, half_clam_dqb2, pbpert_edge,                    &
       !$acc           c_minus, c_plus, ul, ur, vl, vr, wl, wr, opl, opr,          &
@@ -959,8 +1381,8 @@ contains
       !$acc           pprime_lk, pprime_rk, pprime_lk1, pprime_rk1,               &
       !$acc           pkl, pkr, ukl, ukr, vkl, vkr, wkl, wkr,                     &
       !$acc           ope_ppl_k, ope_ppr_k, uv_cross_l, uv_cross_r,               &
-      !$acc           wq_flux_pb, wq_flux_u, wq_flux_v, wq_flux_w)              &
-      !$acc   firstprivate(has_w)
+      !$acc           wq_flux_pb, wq_flux_u, wq_flux_v, wq_flux_w, cl, cr)      &
+      !$acc   firstprivate(has_w, nlayers_f)
       do ifq = 1, nface_f*nq_f
 
          iface = (ifq - 1)/nq_f + 1
@@ -982,12 +1404,11 @@ contains
             do n = 1, ngl_f
                hi = b%psiq(n, iquad)
                I  = mf%face_I(n,1,iface)
-               hp = hi / qb(1,I)
                qbl1 = qbl1 + hi * qb(1,I)
                qbl2 = qbl2 + hi * qb(2,I)
-               qbl3 = qbl3 + hp * qb(3,I)
-               qbl4 = qbl4 + hp * qb(4,I)
-               if (has_w) qbl5 = qbl5 + hp * qb(5,I)
+               qbl3 = qbl3 + hi * u_nod(1,I)
+               qbl4 = qbl4 + hi * u_nod(2,I)
+               if (has_w) qbl5 = qbl5 + hi * u_nod(3,I)
                pbl    = pbl    + hi * init%pbprime_df(I)
             end do
 
@@ -1001,12 +1422,11 @@ contains
                do n = 1, ngl_f
                   hi = b%psiq(n, iquad)
                   I  = mf%face_I(n,2,iface)
-                  hp = hi / qb(1,I)
                   qbr1 = qbr1 + hi * qb(1,I)
                   qbr2 = qbr2 + hi * qb(2,I)
-                  qbr3 = qbr3 + hp * qb(3,I)
-                  qbr4 = qbr4 + hp * qb(4,I)
-                  if (has_w) qbr5 = qbr5 + hp * qb(5,I)
+                  qbr3 = qbr3 + hi * u_nod(1,I)
+                  qbr4 = qbr4 + hi * u_nod(2,I)
+                  if (has_w) qbr5 = qbr5 + hi * u_nod(3,I)
                   pbr    = pbr    + hi * init%pbprime_df(I)
                end do
                qbr3 = qbr1 * qbr3;  qbr4 = qbr1 * qbr4;  qbr5 = qbr1 * qbr5
@@ -1059,58 +1479,27 @@ contains
                Qw_ql1 = ul * qbl5;  Qw_ql2 = vl * qbl5;  Qw_ql3 = wl * qbl5
                Qw_qr1 = ur * qbr5;  Qw_qr2 = vr * qbr5;  Qw_qr3 = wr * qbr5
             end if
-            H_bcl_ql  = 0.0;  H_bcl_qr  = 0.0
-            pprime_lk = 0.0;  pprime_rk = 0.0
 
-            ! Layer contributions
+            ! Layer contributions: traces of this stage (btp_face_bcl_traces_gpu)
+            H_bcl_ql = face_bcl(ifq, 8*nlayers_f + 1)
+            H_bcl_qr = face_bcl(ifq, 8*nlayers_f + 2)
+
             !$acc loop seq
             do k = 1, nlayers_f
 
-               pkl = 0.0;  ukl = 0.0;  vkl = 0.0;  wkl = 0.0
-               !$acc loop seq
-               do n = 1, ngl_f
-                  hi  = b%psiq(n, iquad)
-                  I   = mf%face_I(n,1,iface)
-                  pkl = pkl + hi * qprime_df(1, I, k)
-                  ukl = ukl + hi * qprime_df(2, I, k)
-                  vkl = vkl + hi * qprime_df(3, I, k)
-                  if (has_w) wkl = wkl + hi * qprime_df(4, I, k)
-               end do
-
-               if (er > 0) then
-                  pkr = 0.0;  ukr = 0.0;  vkr = 0.0;  wkr = 0.0
-                  !$acc loop seq
-                  do n = 1, ngl_f
-                     hi  = b%psiq(n, iquad)
-                     I   = mf%face_I(n,2,iface)
-                     pkr = pkr + hi * qprime_df(1, I, k)
-                     ukr = ukr + hi * qprime_df(2, I, k)
-                     vkr = vkr + hi * qprime_df(3, I, k)
-                     if (has_w) wkr = wkr + hi * qprime_df(4, I, k)
-                  end do
-               else
-                  pkr = pkl
-                  if (er == -4) then
-                     un  = nxl * ukl + nyl * vkl + nzl * wkl
-                     ukr = ukl - 2.0 * un * nxl
-                     vkr = vkl - 2.0 * un * nyl
-                     if (has_w) wkr = wkl - 2.0 * un * nzl
-                  else if (er == -2) then
-                     ukr = -ukl;  vkr = -vkl
-                     if (has_w) wkr = -wkl
-                  else
-                     ukr = ukl;  vkr = vkl;  wkr = wkl
-                  end if
-               end if
-
-               ! Dry layer: floor thickness, zero velocity
-               if (pkl < (gravity/init%alpha_mlswe(k)) * dry_cutoff_f) then
-                  pkl = (gravity/init%alpha_mlswe(k)) * dry_cutoff_f
-                  ukl = 0.0;  vkl = 0.0;  wkl = 0.0
-               end if
-               if (pkr < (gravity/init%alpha_mlswe(k)) * dry_cutoff_f) then
-                  pkr = (gravity/init%alpha_mlswe(k)) * dry_cutoff_f
-                  ukr = 0.0;  vkr = 0.0;  wkr = 0.0
+               cl  = 4*(k - 1)
+               cr  = 4*(k - 1) + 4*nlayers_f
+               pkl = face_bcl(ifq, cl + 1)
+               pkr = face_bcl(ifq, cr + 1)
+               ukl = face_bcl(ifq, cl + 2)
+               ukr = face_bcl(ifq, cr + 2)
+               vkl = face_bcl(ifq, cl + 3)
+               vkr = face_bcl(ifq, cr + 3)
+               wkl = 0.0
+               wkr = 0.0
+               if (has_w) then
+                  wkl = face_bcl(ifq, cl + 4)
+                  wkr = face_bcl(ifq, cr + 4)
                end if
 
                ope_ppl_k  = one_eta * pkl
@@ -1135,13 +1524,6 @@ contains
                   Qw_ql2 = Qw_ql2 + vkl * wkl * ope_ppl_k;  Qw_qr2 = Qw_qr2 + vkr * wkr * ope_ppr_k
                   Qw_ql3 = Qw_ql3 + wkl * wkl * ope_ppl_k;  Qw_qr3 = Qw_qr3 + wkr * wkr * ope_ppr_k
                end if
-
-               pprime_lk1 = pprime_lk + pkl
-               pprime_rk1 = pprime_rk + pkr
-               H_bcl_ql   = H_bcl_ql  + 0.5*init%alpha_mlswe(k) * (pprime_lk1 + pprime_lk) * pkl
-               H_bcl_qr   = H_bcl_qr  + 0.5*init%alpha_mlswe(k) * (pprime_rk1 + pprime_rk) * pkr
-               pprime_lk  = pprime_lk1
-               pprime_rk  = pprime_rk1
 
             end do  ! k
 
@@ -1223,9 +1605,9 @@ contains
       end do  ! ifq
       !$acc end parallel loop
 
-      ! Store RHS: left and right sides
+      ! Projection onto the face nodes, stored per (face node, face)
       !$acc parallel loop async(1) gang vector                                               &
-      !$acc   private(iface, n, el, er, I, iquad, ifq, hi, s_pb, s_u, s_v, s_w)    &
+      !$acc   private(iface, n, iquad, ifq, hi, s_pb, s_u, s_v, s_w)                &
       !$acc   firstprivate(has_w)
       do ifn = 1, nface_f*ngl_f
 
@@ -1233,9 +1615,6 @@ contains
          n     = ifn - (iface - 1)*ngl_f
 
          if (G%face_type(iface) == 2) cycle
-
-         el = G%face(7, iface)
-         er = G%face(8, iface)
 
          s_pb = 0.0;  s_u = 0.0;  s_v = 0.0;  s_w = 0.0
          !$acc loop seq
@@ -1248,31 +1627,10 @@ contains
             if (has_w) s_w = s_w + hi * btp%flux_face_q(ifq,4)
          end do
 
-         I = mf%face_I(n,1,iface)
-         !$acc atomic update
-         rhs_btp(1,I) = rhs_btp(1,I) - s_pb
-         !$acc atomic update
-         rhs_btp(2,I) = rhs_btp(2,I) - s_u
-         !$acc atomic update
-         rhs_btp(3,I) = rhs_btp(3,I) - s_v
-         if (has_w) then
-            !$acc atomic update
-            rhs_btp(4,I) = rhs_btp(4,I) - s_w
-         end if
-
-         if (er > 0) then
-            I = mf%face_I(n,2,iface)
-            !$acc atomic update
-            rhs_btp(1,I) = rhs_btp(1,I) + s_pb
-            !$acc atomic update
-            rhs_btp(2,I) = rhs_btp(2,I) + s_u
-            !$acc atomic update
-            rhs_btp(3,I) = rhs_btp(3,I) + s_v
-            if (has_w) then
-               !$acc atomic update
-               rhs_btp(4,I) = rhs_btp(4,I) + s_w
-            end if
-         end if
+         face_proj(1, n, iface) = s_pb
+         face_proj(2, n, iface) = s_u
+         face_proj(3, n, iface) = s_v
+         face_proj(4, n, iface) = s_w
 
       end do  ! ifn
       !$acc end parallel loop

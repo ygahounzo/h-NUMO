@@ -17,6 +17,11 @@ module mod_barotropic_terms
     logical :: wall_set  = .false.   ! wall faces counted
     logical :: has_walls = .false.   ! mesh has wall faces (er = -4 or -2)
 
+    ! Node-gradient weights of btp_bcl_coeffs_qdf, GPU copy with the node fastest so the
+    ! threads (nodes) read consecutive addresses: dh_nod(Iq,ip,1:3) = d psi_ip/dx, dy, dz at
+    ! node Iq, the sums of the tsp%dpsid*_df tables that kernel formed (1.5 GB at 128x128)
+    real, allocatable, dimension(:,:,:), private :: dh_nod
+
     contains
 
     subroutine btp_mom_boundary_df(G, b, mf, init, inp, qb)
@@ -141,8 +146,9 @@ module mod_barotropic_terms
         real, dimension(G%npoin),               intent(in) :: pbprime_df
 
         integer :: Iq, ip, k, npoin_l, nlayers_l, npts_l, npoin_q_l, I
-        real :: dhdx, dhdy, dhdz, dpp
+        integer :: I0, n, m, ie, ir, iqx, iqy, nglx_l, ngly_l, nqx_l, nqe_l
         real :: du_dx, du_dy, du_dz, dv_dx, dv_dy, dv_dz, dw_dx, dw_dy, dw_dz
+        real :: dhdx, dhdy, dhdz, dpp
         real :: btg(9), pbps
         real :: pprime_k, pprime_k1
         real :: H_b, H_bclq, flux(3,3), pbq, hi, dry_k
@@ -154,27 +160,58 @@ module mod_barotropic_terms
         npoin_q_l = G%npoin_q
         nlayers_l = inp%nlayers
         npts_l    = b%npts
+        nglx_l    = b%nglx
+        ngly_l    = b%ngly
+        nqx_l     = b%nqx
+        nqe_l     = b%nqx * b%nqy * b%nqz
         has_w     = (inp%nvar_bcl == 4) ! sphere: w carried
+
+        ! DG (CG is refused in mod_input): the npts nodes of element ie are (ie-1)*npts + ip,
+        ! ip = n + (m-1)*nglx, so tsp%index_df and tsp%indexq are this arithmetic, and
+        ! tsp%psih(ip,Iq) = psiqx(n,iqx)*psiqy(m,iqy) (mod_tensor)
         ! Bottom boundary layer (hbbl_mlswe) in pressure, as the layer split of the stress
         ! (tempbot, mod_create_rhs_mlswe)
         bbl_l     = (inp%botfr /= 0)
         pbl_l     = (gravity/alpha_mlswe(nlayers_l)) * inp%hbbl_mlswe
 
+        ! Node-gradient weights, node fastest (first call)
+        if (.not. allocated(dh_nod)) then
+            allocate(dh_nod(npoin_l, npts_l, 3))
+            !$acc enter data create(dh_nod)
+
+            !$acc parallel loop collapse(2) async(1) default(present) gang vector &
+            !$acc    present(dh_nod, tsp%dpsidx_df, tsp%dpsidy_df, tsp%dpsidz_df,  &
+            !$acc            tsp%dpsidz_df_x, tsp%dpsidz_df_y, tsp%dpsidz_df_z)    &
+            !$acc    firstprivate(npoin_l, npts_l, has_w)
+            do ip = 1, npts_l
+                do Iq = 1, npoin_l
+                    if (has_w) then
+                        dh_nod(Iq,ip,1) = tsp%dpsidx_df(ip,Iq) + tsp%dpsidz_df_x(ip,Iq)
+                        dh_nod(Iq,ip,2) = tsp%dpsidy_df(ip,Iq) + tsp%dpsidz_df_y(ip,Iq)
+                        dh_nod(Iq,ip,3) = tsp%dpsidz_df(ip,Iq) + tsp%dpsidz_df_z(ip,Iq)
+                    else
+                        dh_nod(Iq,ip,1) = tsp%dpsidx_df(ip,Iq)
+                        dh_nod(Iq,ip,2) = tsp%dpsidy_df(ip,Iq)
+                        dh_nod(Iq,ip,3) = 0.0
+                    end if
+                end do
+            end do
+            !$acc end parallel loop
+        end if
+
         ! One thread per node
         !$acc parallel loop async(1) default(present) gang vector         &
         !$acc    present(bcl%dpprime_visc, bcl%dpp_graduvw, bcl%dpp_uvp,  &
         !$acc            btp%btp_dpp_graduvw,                             &
-        !$acc            btp%pbprime_visc, qprime_df,                     &
-        !$acc            tsp%index_df, tsp%dpsidx_df, tsp%dpsidy_df,      &
-        !$acc            tsp%dpsidz_df, tsp%dpsidz_df_x, tsp%dpsidz_df_y, &
-        !$acc            tsp%dpsidz_df_z)                                 &
+        !$acc            btp%pbprime_visc, qprime_df, dh_nod)             &
         !$acc    firstprivate(npoin_l, nlayers_l, npts_l, has_w)          &
         !$acc    private(dhdx, dhdy, dhdz, dpp,                           &
         !$acc            du_dx, du_dy, du_dz, dv_dx, dv_dy, dv_dz,        &
         !$acc            dw_dx, dw_dy, dw_dz,                             &
-        !$acc            btg, pbps, I)
+        !$acc            btg, pbps, I, I0)
         do Iq = 1, npoin_l
             btg = 0.0; pbps = 0.0
+            I0  = ((Iq - 1)/npts_l)*npts_l          ! first node of the element, minus 1
             !$acc loop seq
             do k = 1, nlayers_l
                 dpp = qprime_df(1,Iq,k)
@@ -185,15 +222,10 @@ module mod_barotropic_terms
                 dw_dx = 0.0; dw_dy = 0.0; dw_dz = 0.0
                 !$acc loop seq
                 do ip = 1, npts_l
-                    I    = tsp%index_df(ip,Iq)
-                    dhdx = tsp%dpsidx_df(ip,Iq)
-                    dhdy = tsp%dpsidy_df(ip,Iq)
-                    dhdz = 0.0
-                    if (has_w) then
-                        dhdx = dhdx + tsp%dpsidz_df_x(ip,Iq)
-                        dhdy = dhdy + tsp%dpsidz_df_y(ip,Iq)
-                        dhdz = tsp%dpsidz_df(ip,Iq) + tsp%dpsidz_df_z(ip,Iq)
-                    end if
+                    I    = I0 + ip
+                    dhdx = dh_nod(Iq,ip,1)
+                    dhdy = dh_nod(Iq,ip,2)
+                    dhdz = dh_nod(Iq,ip,3)
                     du_dx = du_dx + dhdx*qprime_df(2,I,k)
                     du_dy = du_dy + dhdy*qprime_df(2,I,k)
                     dv_dx = dv_dx + dhdx*qprime_df(3,I,k)
@@ -245,9 +277,10 @@ module mod_barotropic_terms
         !$acc parallel loop async(1) default(present) gang vector                  &
         !$acc    private(pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1,              &
         !$acc            H_b, H_bclq, flux, pbq, hi, I, dbot, wbl, ubl, vbl, wwbl,  &
-        !$acc            pk, uk, vk, wk)                                           &
-        !$acc    firstprivate(npoin_q_l, nlayers_l, npts_l, has_w, bbl_l, pbl_l)   &
-        !$acc    present(tsp%indexq, tsp%psih, qprime_df, alpha_mlswe, pbprime_df, &
+        !$acc            pk, uk, vk, wk, I0, ie, ir, iqx, iqy, n, m)               &
+        !$acc    firstprivate(npoin_q_l, nlayers_l, npts_l, has_w, bbl_l, pbl_l,   &
+        !$acc                 nglx_l, ngly_l, nqx_l, nqe_l)                        &
+        !$acc    present(b%psiqx, b%psiqy, qprime_df, alpha_mlswe, pbprime_df,     &
         !$acc            btp%bcl_H, btp%bcl_flux, btp%bcl_btp_flux, btp%pbq)
         do Iq = 1, npoin_q_l
            H_b = 0.0
@@ -255,11 +288,21 @@ module mod_barotropic_terms
 
            flux = 0.0
 
+           ! Element and quad point of Iq; I0 + ip are the element's nodes
+           ie  = (Iq - 1)/nqe_l + 1
+           ir  = Iq - 1 - (ie - 1)*nqe_l
+           iqy = ir/nqx_l + 1
+           iqx = ir - (iqy - 1)*nqx_l + 1
+           I0  = (ie - 1)*npts_l
+
            ! pbprime at the quad point
            !$acc loop seq
-           do ip = 1, npts_l
-              I   = tsp%indexq(ip, Iq)
-              pbq = pbq + tsp%psih(ip, Iq) * pbprime_df(I)
+           do m = 1, ngly_l
+              !$acc loop seq
+              do n = 1, nglx_l
+                 I   = I0 + n + (m - 1)*nglx_l
+                 pbq = pbq + (b%psiqx(n, iqx) * b%psiqy(m, iqy)) * pbprime_df(I)
+              end do
            end do
 
            ! Layer loop: H_b and the momentum flux
@@ -268,13 +311,16 @@ module mod_barotropic_terms
               pp_k = 0.0;  up_k = 0.0;  vp_k = 0.0;  wp_k = 0.0
 
               !$acc loop seq
-              do ip = 1, npts_l
-                 I    = tsp%indexq(ip, Iq)
-                 hi   = tsp%psih(ip, Iq)
-                 pp_k = pp_k + hi * qprime_df(1, I, k)
-                 up_k = up_k + hi * qprime_df(2, I, k)
-                 vp_k = vp_k + hi * qprime_df(3, I, k)
-                 if (has_w) wp_k = wp_k + hi * qprime_df(4, I, k)
+              do m = 1, ngly_l
+                 !$acc loop seq
+                 do n = 1, nglx_l
+                    I    = I0 + n + (m - 1)*nglx_l
+                    hi   = b%psiqx(n, iqx) * b%psiqy(m, iqy)
+                    pp_k = pp_k + hi * qprime_df(1, I, k)
+                    up_k = up_k + hi * qprime_df(2, I, k)
+                    vp_k = vp_k + hi * qprime_df(3, I, k)
+                    if (has_w) wp_k = wp_k + hi * qprime_df(4, I, k)
+                 end do
               end do
 
               ! Dry layer: floor thickness, zero velocity
@@ -313,12 +359,16 @@ module mod_barotropic_terms
               do k = nlayers_l, 1, -1
                  pk = 0.0;  uk = 0.0;  vk = 0.0;  wk = 0.0
                  !$acc loop seq
-                 do ip = 1, npts_l
-                    I  = tsp%indexq(ip, Iq)
-                    pk = pk + tsp%psih(ip, Iq) * qprime_df(1, I, k)
-                    uk = uk + tsp%psih(ip, Iq) * qprime_df(2, I, k)
-                    vk = vk + tsp%psih(ip, Iq) * qprime_df(3, I, k)
-                    if (has_w) wk = wk + tsp%psih(ip, Iq) * qprime_df(4, I, k)
+                 do m = 1, ngly_l
+                    !$acc loop seq
+                    do n = 1, nglx_l
+                       I  = I0 + n + (m - 1)*nglx_l
+                       hi = b%psiqx(n, iqx) * b%psiqy(m, iqy)
+                       pk = pk + hi * qprime_df(1, I, k)
+                       uk = uk + hi * qprime_df(2, I, k)
+                       vk = vk + hi * qprime_df(3, I, k)
+                       if (has_w) wk = wk + hi * qprime_df(4, I, k)
+                    end do
                  end do
                  if (pk < (gravity/alpha_mlswe(k)) * inp%dry_cutoff) then
                     pk = (gravity/alpha_mlswe(k)) * inp%dry_cutoff

@@ -788,6 +788,11 @@ module mod_input
       inp%lgpu_kernels                   = lgpu_kernels
       inp%lradial_sphere_normal          = lradial_sphere_normal
       inp%btp_collocation                = btp_collocation
+
+      ! The standard barotropic GPU kernels index nodes and quad points element by element (DG)
+      if (lgpu_kernels .and. .not. btp_collocation .and. space_method == 'cgc') &
+         error stop "space_method = 'cgc' is not supported by the standard barotropic GPU kernels (DG only)"
+
       inp%lbtp_visc_held                 = lbtp_visc_held
       inp%lico_mesh_external             = lico_mesh_external
       if(lico_mesh_external.and.trim(geometry_type)/="sphere_ico") &

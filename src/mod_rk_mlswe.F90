@@ -30,7 +30,7 @@ contains
       use mod_mpi_communicator,  only: mpi_communicator
       use mod_metrics,           only: metrics
       use mod_tensor,            only: tensor_CS
-      use mod_rhs_btp,           only: create_rhs_btp
+      use mod_rhs_btp,           only: create_rhs_btp, btp_face_bcl_traces_gpu, btp_rk_stage_set
       use mod_barotropic_terms,  only: btp_mom_boundary_df
       use mod_btp_colloc,        only: btp_colloc_begin, create_rhs_btp_colloc, btp_colloc_to_quad, &
                                        btp_colloc_flux_match, btp_colloc_flux_match_quad, btp_colloc_rk_stage
@@ -59,7 +59,7 @@ contains
 
       integer :: mstep, ik, I, iv, nvarb_f, iarr, ichk, narr_ave
       real    :: N_inv, a0, a1, a2, dtt, inv_qb1, wst_l, qnew, rhs_k, nx, ny, nz, unl
-      logical :: use_q0, use_q2, use_visc, visc_held, has_w, save0, save2, fused
+      logical :: use_q0, use_q2, use_visc, visc_held, has_w, save0, save2, fused, colloc_terms, fused_std
 
       nvarb_f  = inp%nvar_btp
       use_visc = (inp%method_visc > 0)
@@ -68,8 +68,17 @@ contains
       has_w    = (inp%nvar_btp == 5)   ! sphere: w carried
 
       ! Collocated GPU solver: the volume kernel does the SSPRK update of each node when
+      ! no viscosity is added to the RHS after it (MPI faces: added as a correction,
+      ! btp_colloc_mpi_apply)
+      fused = inp%btp_collocation .and. inp%lgpu_kernels .and. .not. use_visc
+
+      ! Standard GPU solver: the volume kernel B2 does the SSPRK update of each node when
       ! nothing is added to the RHS after it (no MPI faces, no viscosity)
-      fused = inp%btp_collocation .and. inp%lgpu_kernels .and. par%num_nbh == 0 .and. .not. use_visc
+      fused_std = inp%lgpu_kernels .and. .not. inp%btp_collocation .and. .not. use_visc &
+                  .and. par%num_nbh == 0
+
+      ! eta_cor mass source and the nodal velocity average uvb_ave_df: collocated solver only
+      colloc_terms = inp%btp_collocation
 
       ! Device work runs on async queue 1; the host waits only before MPI sends,
       ! the viscosity and at the end
@@ -112,6 +121,10 @@ contains
       ! Collocated BTP: zero the nodal accumulators, build the layer coefficients
       if (inp%btp_collocation) call btp_colloc_begin(G, inp, b, init, btp, qprime_df)
 
+      ! Standard GPU solver: baroclinic traces at the face quad points, fixed over the sub-steps
+      if (inp%lgpu_kernels .and. .not. inp%btp_collocation) &
+         call btp_face_bcl_traces_gpu(G, b, inp, mf, init, qprime_df)
+
       ! Held viscosity: graduvb_ave and graduvb_face_ave hold the start gradient
       ! itself (not a sum), so the layer Laplacian sees the same gradient
       if (visc_held) then
@@ -147,8 +160,10 @@ contains
                call create_rhs_btp_colloc(G, inp, b, mf, par, btp, init, ref, mpic, tsp, mt, ik, &
                   btp%rhs_btp, qb_df, qprime_df)
             else
-            call create_rhs_btp(G, inp, b, mf, par, btp, init, ref, mpic, mt, tsp, &
-               btp%rhs_btp, qb_df, qprime_df)
+               if (inp%lgpu_kernels) &
+                  call btp_rk_stage_set(fused_std, a0, a1, a2, dtt, use_q0, use_q2, save0, save2, wst_l)
+               call create_rhs_btp(G, inp, b, mf, par, btp, init, ref, mpic, mt, tsp, &
+                  btp%rhs_btp, qb_df, qprime_df)
             end if
 
             if (use_visc .and. .not. visc_held) then
@@ -157,8 +172,8 @@ contains
                                          btp%rhs_btp_visc, qb_df)
             end if
 
-            ! SSPRK update (done in the collocated volume kernel when fused)
-            if (.not. fused) then
+            ! SSPRK update (done in the volume kernel when fused or fused_std)
+            if (.not. (fused .or. fused_std)) then
 
                !$acc parallel loop default(present) async(1) present(btp%qb0_df, btp%qb2_df, btp%rhs_btp_visc, &
                !$acc                        btp%ope2_ave_df, btp%uvb_ave_df, btp%rhs_btp,                      &
@@ -166,7 +181,7 @@ contains
                !$acc                        mt%massinv, qb_df)                                                 &
                !$acc    private(iv, qnew, rhs_k, inv_qb1, nx, ny, nz, unl)                                     &
                !$acc    firstprivate(a0, a1, a2, dtt, nvarb_f, wst_l, use_q0, use_q2, use_visc, has_w,         &
-               !$acc                 save0, save2)
+               !$acc                 save0, save2, colloc_terms)
                do I = 1, G%npoin
 
                   ! Stage-start states: qb0 at stage 1, qb2 (after stage 2) at stage 3
@@ -191,7 +206,7 @@ contains
                   !$acc loop seq
                   do iv = 3, nvarb_f
 
-                     btp%uvb_ave_df(iv-2,I) = btp%uvb_ave_df(iv-2,I) + wst_l*(qb_df(iv,I) * inv_qb1)
+                     if (colloc_terms) btp%uvb_ave_df(iv-2,I) = btp%uvb_ave_df(iv-2,I) + wst_l*(qb_df(iv,I) * inv_qb1)
                      rhs_k = btp%rhs_btp(iv-1,I)
 
                      if (use_visc) rhs_k = rhs_k + btp%rhs_btp_visc(iv-2,I)
@@ -203,13 +218,16 @@ contains
                      qb_df(iv,I) = qnew + dtt * (mt%massinv(I) * rhs_k)
                   end do
 
-                  ! Mass, with the eta_cor source (zero without collocation)
+                  ! Mass, with the eta_cor source (collocated solver only)
                   qnew = a1*qb_df(2,I)
 
                   if (use_q0) qnew = a0*btp%qb0_df(2,I) + qnew
                   if (use_q2) qnew = qnew + a2*btp%qb2_df(2,I)
 
-                  qb_df(2,I) = qnew + dtt * (mt%massinv(I) * (btp%rhs_btp(1,I) + btp%etacor_src_df(I)))
+                  rhs_k = btp%rhs_btp(1,I)
+                  if (colloc_terms) rhs_k = rhs_k + btp%etacor_src_df(I)
+
+                  qb_df(2,I) = qnew + dtt * (mt%massinv(I) * rhs_k)
                   qb_df(1,I) = qb_df(2,I) + init%pbprime_df(I)
 
                   ! Sphere: remove the radial momentum

@@ -35,6 +35,11 @@ module mod_btp_colloc
    logical :: rk_save0  = .false.        ! store qb0 (stage-start state of the sub-step)
    logical :: rk_save2  = .false.        ! store qb2 (state after stage 2, 5-stage SSPRK)
 
+   ! MPI-face fluxes, added at each node in a fixed order (no atomics, run-to-run
+   ! reproducible) with the gather table of mod_mpi_face_gather
+   logical :: mpi_flux_set = .false.
+   real, allocatable :: mpi_flux(:,:,:)  ! (4,ngl,nboun_valid) MPI-face flux (mass, u, v, w) x J_f
+
 contains
 
    subroutine btp_colloc_check(inp)
@@ -316,13 +321,22 @@ contains
          call btp_colloc_faces(G, b, inp, mf, init, btp, rhs_btp, qb_df, qprime_df)
       end if
 
-      ! 4. Receive the neighbour states, 5. MPI face fluxes
-      ! (the eta_cor source is added in the SSPRK update, mod_rk_mlswe)
+      ! 4. Receive the neighbour states, 5. MPI face fluxes, added at each node in a
+      ! fixed order (with rk_fused: as a correction of the fused update)
+      ! (the eta_cor source is added in the SSPRK update)
       if (par%num_nbh > 0) then
+
+         if (.not. mpi_flux_set) then
+            call btp_colloc_mpi_setup(G, b, mf, ref, inp%nlayers)
+            mpi_flux_set = .true.
+         end if
+
          call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
          call unpack_data_dg_general_df(G, b, par, ref%q_send, ref%q_recv, ref%send_data_dg, ref%recv_data_dg, &
                                         ref%nbtp_var, ref%nboun_valid)
-         call btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs_btp)
+         call btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref)
+         call btp_colloc_mpi_apply(G, inp, init, mt, rhs_btp, qb_df)
+
       end if
 
    end subroutine create_rhs_btp_colloc
@@ -2249,9 +2263,145 @@ contains
 
    end subroutine btp_colloc_gather_setup
 
-subroutine btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs)
+   subroutine btp_colloc_mpi_setup(G, b, mf, ref, nlayers)
 
-   ! Collocated MPI-face term, left side; right state from ref%q_recv (CPU and GPU)
+      ! First call: MPI-face gather table and flux storage
+
+      use mod_basis,           only: basis
+      use mod_grid,            only: grid
+      use mod_face,            only: face_CS
+      use mod_ref,             only: mref
+      use mod_mpi_face_gather, only: mpi_face_gather_setup
+
+      implicit none
+
+      type(grid),    intent(in) :: G
+      type(basis),   intent(in) :: b
+      type(face_CS), intent(in) :: mf
+      type(mref),    intent(in) :: ref
+      integer,       intent(in) :: nlayers
+
+      call mpi_face_gather_setup(G, b, mf, ref, nlayers)
+
+      allocate(mpi_flux(4, b%ngl, max(ref%nboun_valid, 1)))
+      mpi_flux = 0.0
+
+      !$acc enter data copyin(mpi_flux)
+
+   end subroutine btp_colloc_mpi_setup
+
+   subroutine btp_colloc_mpi_apply(G, inp, init, mt, rhs_btp, qb_df)
+
+      ! Adds the MPI-face fluxes to their nodes, xi-face then eta-face (fixed order).
+      ! rk_fused: the volume kernel has already updated qb_df with the local RHS; the SSPRK
+      ! update is linear in the RHS, so the MPI part is added as a correction:
+      !    q += dtt * massinv * r_mpi,  then qb(1) = qb(2) + pbprime and the radial
+      !    momentum removed again (a projection: removing it twice changes nothing).
+      ! Otherwise: rhs_btp += r_mpi.
+
+      use mod_grid,    only: grid
+      use mod_input,   only: input
+      use mod_initial, only: initial
+      use mod_metrics,         only: metrics
+      use mod_mpi_face_gather, only: mpi_nnode, mpi_node, mpi_gather
+
+      implicit none
+
+      type(grid),    intent(in) :: G
+      type(input),   intent(in) :: inp
+      type(initial), intent(in) :: init
+      type(metrics), intent(in) :: mt
+
+      real, dimension(inp%nvar_btp-1,G%npoin), intent(inout) :: rhs_btp
+      real, dimension(inp%nvar_btp,G%npoin),   intent(inout) :: qb_df
+
+      integer :: n, l, I, fi, iqf, kk, ngl_l, nnode_l
+      real    :: r1, r2, r3, r4, dtt_l, dm, unl, nx, ny, nz
+      logical :: has_w, fuse_l
+
+      has_w   = (inp%nvar_btp == 5)
+      fuse_l  = rk_fused
+      dtt_l   = rk_dtt
+      ngl_l   = size(mpi_flux, 2)
+      nnode_l = mpi_nnode
+
+      if (nnode_l < 1) return
+
+      !$acc parallel loop default(present) gang vector async(1)                       &
+      !$acc    present(mpi_node, mpi_gather, mpi_flux, rhs_btp, qb_df, mt%massinv,      &
+      !$acc            init%pbprime_df, init%kvector)                                  &
+      !$acc    private(I, l, fi, iqf, kk, r1, r2, r3, r4, dm, unl, nx, ny, nz)          &
+      !$acc    firstprivate(has_w, fuse_l, dtt_l, ngl_l)
+      do n = 1, nnode_l
+
+         I = mpi_node(n)
+
+         ! Sum of the face fluxes (left side: subtracted)
+         r1 = 0.0
+         r2 = 0.0
+         r3 = 0.0
+         r4 = 0.0
+
+         !$acc loop seq
+         do l = 1, 2
+
+            fi = mpi_gather(l, n)
+
+            if (fi /= 0) then
+
+               iqf = mod(fi - 1, ngl_l) + 1
+               kk  = (fi - 1) / ngl_l + 1
+
+               r1 = r1 - mpi_flux(1,iqf,kk)
+               r2 = r2 - mpi_flux(2,iqf,kk)
+               r3 = r3 - mpi_flux(3,iqf,kk)
+               r4 = r4 - mpi_flux(4,iqf,kk)
+
+            end if
+
+         end do
+
+         if (.not. fuse_l) then
+
+            rhs_btp(1,I) = rhs_btp(1,I) + r1
+            rhs_btp(2,I) = rhs_btp(2,I) + r2
+            rhs_btp(3,I) = rhs_btp(3,I) + r3
+            if (has_w) rhs_btp(4,I) = rhs_btp(4,I) + r4
+
+         else
+
+            ! Correction of the fused SSPRK update
+            dm = dtt_l * mt%massinv(I)
+
+            qb_df(3,I) = qb_df(3,I) + dm * r2
+            qb_df(4,I) = qb_df(4,I) + dm * r3
+            if (has_w) qb_df(5,I) = qb_df(5,I) + dm * r4
+
+            qb_df(2,I) = qb_df(2,I) + dm * r1
+            qb_df(1,I) = qb_df(2,I) + init%pbprime_df(I)
+
+            ! Sphere: remove the radial momentum
+            if (has_w) then
+               nx  = init%kvector(1,I)
+               ny  = init%kvector(2,I)
+               nz  = init%kvector(3,I)
+               unl = qb_df(3,I)*nx + qb_df(4,I)*ny + qb_df(5,I)*nz
+               qb_df(3,I) = qb_df(3,I) - unl*nx
+               qb_df(4,I) = qb_df(4,I) - unl*ny
+               qb_df(5,I) = qb_df(5,I) - unl*nz
+            end if
+
+         end if
+
+      end do
+      !$acc end parallel loop
+
+   end subroutine btp_colloc_mpi_apply
+
+subroutine btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref)
+
+   ! Collocated MPI-face flux, left side; right state from ref%q_recv (CPU and GPU).
+   ! Stored in mpi_flux, added to the nodes by btp_colloc_mpi_apply.
 
    use mod_grid,      only: grid
    use mod_input,     only: input
@@ -2273,8 +2423,6 @@ subroutine btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs)
    type(btp_CS),      intent(inout) :: btp
    type(initial),     intent(in)    :: init
    type(mref),        intent(in)    :: ref
-
-   real,           intent(inout) :: rhs(inp%nvar_btp-1, G%npoin)
 
    integer :: kk, iface, iquad, el, I, k, ii, iv, nboun_valid
    real :: wq, nxl, nyl, nzl, nxr, nyr, nzr
@@ -2308,7 +2456,7 @@ subroutine btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs)
    ! Store RHS: left side only
    !$acc parallel loop default(present) gang vector collapse(2) async(1)                    &
    !$acc    present(ref%face_pack_list, ref%q_send, ref%q_recv, G%face, G%intma,            &
-   !$acc            mf%imapl, mf%normal_vector, mf%jac_face, init%alpha_mlswe, rhs,         &
+   !$acc            mf%imapl, mf%normal_vector, mf%jac_face, init%alpha_mlswe, mpi_flux,    &
    !$acc            btp%bcl_dalpha, btp%bcl_pprime_face_df,                                 &
    !$acc            btp%btp_mass_flux_face_ave_df, btp%Qu_face_ave_df, btp%Qv_face_ave_df,  &
    !$acc            btp%Qw_face_ave_df, btp%ope_face_ave_df, btp%ope2_face_ave_df,          &
@@ -2484,19 +2632,13 @@ subroutine btp_colloc_nbhs_faces(G, inp, b, mf, par, btp, init, ref, rhs)
             flux_w = 0.5*(fxl-fxr) - (0.25*clam)*(qbr(5)-qbl(5))
          end if
 
-         ! Store RHS: left side
+         ! Store the face flux (left side); btp_colloc_mpi_apply adds it to the node
          wq = mf%jac_face(iquad,1,iface)
-         I  = G%intma(mf%imapl(1,iquad,1,iface), mf%imapl(2,iquad,1,iface), mf%imapl(3,iquad,1,iface), el)
-         !$acc atomic update
-         rhs(1,I) = rhs(1,I) - wq*flux_pb
-         !$acc atomic update
-         rhs(2,I) = rhs(2,I) - wq*flux_u
-         !$acc atomic update
-         rhs(3,I) = rhs(3,I) - wq*flux_v
-         if (has_w) then
-            !$acc atomic update
-            rhs(4,I) = rhs(4,I) - wq*flux_w
-         end if
+
+         mpi_flux(1,iquad,kk) = wq*flux_pb
+         mpi_flux(2,iquad,kk) = wq*flux_u
+         mpi_flux(3,iquad,kk) = wq*flux_v
+         mpi_flux(4,iquad,kk) = wq*flux_w
 
       end do
    end do
