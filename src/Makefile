@@ -8,6 +8,7 @@ DIRS +=
 #.NOTPARALLEL:
 
 SOURCEF += amain.F90
+SOURCEF += mod_mesh_adapt.F90
 SOURCEF += mod_variables.F90
 SOURCEF += mod_openacc_utilities.F90
 SOURCEF += apply_boundary_conditions.F90

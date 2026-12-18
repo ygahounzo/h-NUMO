@@ -12,7 +12,8 @@ module mod_barotropic_terms
 
     public :: &
                 btp_mom_boundary_df, &
-                btp_bcl_coeffs_qdf
+                btp_bcl_coeffs_qdf, &
+                btp_terms_free
 
     logical :: wall_set  = .false.   ! wall faces counted
     logical :: has_walls = .false.   ! mesh has wall faces (er = -4 or -2)
@@ -404,5 +405,20 @@ module mod_barotropic_terms
        !$acc wait(1)   ! queue 1 work of this routine done before returning
 
     end subroutine btp_bcl_coeffs_qdf
+
+    !> Free the mesh-sized node-gradient weights and the wall flag (before a mesh adapt);
+    !> the next call sets them again
+    subroutine btp_terms_free()
+
+        implicit none
+
+        if (allocated(dh_nod)) then
+            !$acc exit data delete(dh_nod)
+            deallocate(dh_nod)
+        end if
+
+        wall_set = .false.
+
+    end subroutine btp_terms_free
 
 end module mod_barotropic_terms

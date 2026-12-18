@@ -40,7 +40,8 @@ module mod_bcl_filter
     implicit none
 
     private
-    public :: bcl_filter_init, bcl_filter_apply, bcl_filter_report
+    public :: bcl_filter_init, bcl_filter_apply, bcl_filter_report, bcl_filter_free
+    public :: q_ref, qb_ref
 
     real, allocatable :: jac_n(:)         ! |J| at each DG node (npoin)
     real, allocatable :: q_ref(:,:,:)     ! layer reference state (nvar_bcl,npoin,nlayers)
@@ -122,6 +123,21 @@ contains
         !$acc enter data copyin(b%fx, b%fy, jac_n, q_ref, qb_ref, vinv, eps_e) create(q_wk, qb_wk)
 
     end subroutine bcl_filter_init
+
+    !> Free all filter arrays (before a mesh adapt); bcl_filter_init allocates them again
+    subroutine bcl_filter_free()
+
+        implicit none
+
+        if (allocated(jac_n))  deallocate(jac_n)
+        if (allocated(q_ref))  deallocate(q_ref)
+        if (allocated(qb_ref)) deallocate(qb_ref)
+        if (allocated(q_wk))   deallocate(q_wk)
+        if (allocated(qb_wk))  deallocate(qb_wk)
+        if (allocated(vinv))   deallocate(vinv)
+        if (allocated(eps_e))  deallocate(eps_e)
+
+    end subroutine bcl_filter_free
 
     subroutine bcl_filter_apply(G, b, inp, pbprime_df, q_df, qb_df)
 

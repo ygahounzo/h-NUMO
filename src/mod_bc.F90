@@ -15,6 +15,7 @@ module mod_bc
 
     public :: &
         mod_bc_create, &
+        mod_bc_free, &
         mod_bc_create_iperiodic, &
         read_bc, &
         create_bc_list,&
@@ -64,6 +65,18 @@ contains
         call create_bc_list(G, b, mf, par)
 
     end subroutine mod_bc_create
+
+    !> Free the mesh-sized boundary arrays (before a mesh adapt)
+    subroutine mod_bc_free()
+
+        implicit none
+
+        if (allocated(normals))     deallocate(normals)
+        if (allocated(ipoin_bound)) deallocate(ipoin_bound)
+        if (allocated(ip_bound_bc)) deallocate(ip_bound_bc)
+        if (allocated(bc_list))     deallocate(bc_list)
+
+    end subroutine mod_bc_free
 
     !-----------------------------------------------------------------------!
     !@brief This subroutine reads boundary condition patches. First, read bc.inp,

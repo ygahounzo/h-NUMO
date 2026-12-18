@@ -24,9 +24,10 @@ module mod_time_loop
     use mpi
     use mod_openacc_utilities, only: openacc_initialize, openacc_enter_data
     use mod_initial_mlswe,    only: bcl_itime
-    use mod_bcl_filter,       only: bcl_filter_init, bcl_filter_apply, bcl_filter_report
+    use mod_bcl_filter,       only: bcl_filter_init, bcl_filter_apply, bcl_filter_report, bcl_filter_free
     use mod_btp_colloc,       only: btp_colloc_check
-    use mod_ape,              only: ape_init, ape_energy
+    use mod_ape,              only: ape_init, ape_energy, ape_free
+    use mod_mesh_adapt,       only: mesh_adapt
 
     implicit none
 
@@ -46,19 +47,19 @@ contains
 
         implicit none
 
-        type(grid),             intent(in)    :: G
-        type(input),            intent(in)    :: inp
+        type(grid),             intent(inout) :: G
+        type(input),            intent(inout) :: inp
         type(basis),            intent(in)    :: b
-        type(grid_global),      intent(in)    :: gg
-        type(parallel_CS),      intent(in)    :: par
-        type(face_CS),          intent(in)    :: mf
+        type(grid_global),      intent(inout) :: gg
+        type(parallel_CS),      intent(inout) :: par
+        type(face_CS),          intent(inout) :: mf
         type(btp_CS),           intent(inout) :: btp
         type(bcl_CS),           intent(inout) :: bcl
-        type(initial),          intent(in)    :: init
+        type(initial),          intent(inout) :: init
         type(mref),             intent(inout) :: ref
         type(mpi_communicator), intent(inout) :: mpic
-        type(tensor_CS),        intent(in)    :: tsp
-        type(metrics),          intent(in)    :: mt
+        type(tensor_CS),        intent(inout) :: tsp
+        type(metrics),          intent(inout) :: mt
 
         real, dimension(:,:,:), allocatable :: qout_mlswe
         integer :: AllocateStatus
@@ -67,7 +68,7 @@ contains
         real :: mass_conserv_l, mass_conserv_g
         real :: mass_conserv0_g(inp%nlayers)
         integer :: m, itime
-        integer :: irestart, ntime, inorm
+        integer :: irestart, ntime, inorm, iadapt, nadapt
         integer :: iwrite_restart, irestart_nc
         logical :: lexist_restart_nc
         integer :: iloop, i, j, icol, ivar, npoin_bound, ifnp, idone, ii
@@ -92,6 +93,20 @@ contains
         ! Setup Number of Time-steps
         time  = 0
         ntime = ceiling(inp%time_final / inp%dt)
+
+        ! Flow-driven adapt: adapt to the initial state before the first step, with the
+        ! initial conditions evaluated again on each new mesh (amr_adapt_lvl times)
+        if ((inp%amr_flow_tol > 0.0 .or. inp%amr_flow_tol_vel > 0.0) .and. inp%amr_adapt_time >= 0.0 &
+            .and. inp%time_initial == 0) then
+            do l = 1, inp%amr_adapt_lvl
+                bcl%q_df  = init%q_df
+                btp%qb_df = init%qb_df
+                call mesh_adapt(G, inp, b, gg, par, mf, btp, bcl, init, tsp, mt, ref, mpic, time)
+            end do
+            ! set up again below for the final mesh
+            call bcl_filter_free()
+            call ape_free()
+        end if
 
         ! Allocate Memory
         allocate(qout_mlswe(5, G%npoin, inp%nlayers),   &
@@ -251,6 +266,13 @@ contains
             end if
         end if
 
+        ! Step after which the mesh is first adapted (amr_adapt_time >= 0), and the
+        ! number of steps between adapts after it (amr_adapt_interval > 0)
+        iadapt = -1
+        nadapt = 0
+        if (inp%amr_adapt_time >= 0.0) iadapt = nint(inp%amr_adapt_time / inp%dt)
+        if (inp%amr_adapt_interval > 0.0) nadapt = max(1, nint(inp%amr_adapt_interval / inp%dt))
+
         ! Time Loop
 
         idone   = 0
@@ -300,6 +322,14 @@ contains
                     call write_filter_energy(time, itime, filter_energy_before, filter_energy_after, .false.)
                 end if
               end if
+            end if
+
+            ! Adapt the mesh: state moved, mesh arrays rebuilt
+            if (itime == iadapt) then
+                if (nadapt > 0) iadapt = iadapt + nadapt
+                call mesh_adapt(G, inp, b, gg, par, mf, btp, bcl, init, tsp, mt, ref, mpic, time)
+                deallocate(qout_mlswe)
+                allocate(qout_mlswe(5, G%npoin, inp%nlayers))
             end if
 
             call cpu_time(time2)

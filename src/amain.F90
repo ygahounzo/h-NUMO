@@ -15,6 +15,7 @@ program numo3d
   use mod_types,           only: r8
   use mod_mpi_utilities,   only: initialize_mpi_util, finalize_mpi_util, irank, irank0, numproc, wtime
   use mod_p4est,           only: mod_p4est_finalize
+  use mod_mesh_adapt,      only: initialize_fields
   use mod_grid,            only: grid
   use mod_input,           only: input
   use mod_basis,           only: basis
@@ -107,99 +108,6 @@ program numo3d
   call finalize_mpi_util(ierr)
 
 end program numo3d
-
-!---------------------------------------------------
-!>@brief Re-initialize data after refinement
-!---------------------------------------------------
-subroutine initialize_fields(G, inp, b, par, mf, btp, bcl, init, tsp, mt, ref, mpic)
-
-  use mod_bc,              only: mod_bc_create
-  use mod_mpi_communicator, only: mod_mpi_communicator_create, mpi_communicator
-  use mod_face,            only: mod_face_create, mod_face_create_boundary, face_CS, mod_face_split_hanging, &
-                                 mod_face_nc_mpi_setup, mod_face_snap_hanging
-  use mod_grid,            only: grid
-  use mod_initial,         only: mod_initial_create, initial
-  use mod_input,           only: input
-  use mod_basis,           only: basis
-  use mod_metrics,         only: mod_metrics_create_metrics, mod_metrics_create_mass, metrics
-  use mod_mpi_utilities,   only: irank, irank0
-  use mod_parallel,        only: parallel_CS, mod_parallel_reorder
-  use mod_variables,       only: mod_allocate_mlswe, btp_CS, bcl_CS
-  use mod_ref,             only: mod_ref_create, mref
-  use mod_tensor,          only: compute_tensor_product, tensor_CS
-
-  implicit none
-
-  type(grid),            intent(inout) :: G
-  type(input),           intent(inout) :: inp
-  type(basis),           intent(in)    :: b
-  type(parallel_CS),     intent(inout) :: par
-  type(face_CS),         intent(inout) :: mf
-  type(btp_CS),          intent(inout) :: btp
-  type(bcl_CS),          intent(inout) :: bcl
-  type(initial),         intent(inout) :: init
-  type(tensor_CS),       intent(inout) :: tsp
-  type(metrics),         intent(inout) :: mt
-  type(mref),            intent(inout) :: ref
-  type(mpi_communicator), intent(inout) :: mpic
-
-  !-----Create FACE, METRICS, MASS Matrix-----!
-  ! Non-conforming mesh: each hanging face becomes two half faces
-  call mod_face_split_hanging(G, inp, b, par)
-
-  ! Create Face Data Structures on Processor
-  call mod_face_create(G, inp, b, mf)
-  ! Hanging faces: child face nodes onto the coarse face (curved meshes), rebuild the
-  ! face geometry, then halves and child geometry from the neighbour on rank boundaries
-  if (inp%is_mlswe) then
-     if (mod_face_snap_hanging(G, b, mf, par)) call mod_face_create(G, inp, b, mf)
-     call mod_face_nc_mpi_setup(G, b, mf, par)
-  end if
-  if (irank == irank0) print *, "Faces Created"
-
-  ! Create Metrics
-  call mod_metrics_create_metrics(G, b, inp, mt)
-  if (irank == irank0) print *, "Metrics Created"
-
-  ! Create the Boundary of each Processor Element
-  call mod_face_create_boundary(G, mf, G%nboun)
-  if (irank == irank0) print *, "Boundary Created"
-
-   if (par%nproc > 1) then
-      call mod_parallel_reorder(par, mf%face_send)
-   endif
-
-   ! Tensor products
-   call compute_tensor_product(G, b, mt, tsp)
-   if (irank == irank0) print *, "Tensor Products Computed"
-
-  ! Create Initial Conditions, Boundary Conditions, reference fields, and Metric terms
-
-   ! allocate btp_variables
-   call mod_allocate_mlswe(inp, G, b, btp, bcl)
-
-  !Create Initial Conditions
-  call mod_initial_create(inp, b, G, mf, init, mt, par)
-  if (irank == irank0) print *, "Initial Fields Created"
-
-  ! Create Boundary Condtions
-  call mod_bc_create(G, b, mf, par)
-  if (irank == irank0) print *, "Boundary Conditions Created"
-
-  ! Create Mass Matrix
-  call mod_metrics_create_mass(G, b, par, mt)
-  if (irank == irank0) print *, "Mass Matrix Created"
-
-  ! Create Reference Fields
-  call mod_ref_create(G, inp, init, par, b, ref)
-  if (irank == irank0) print *, "Reference Fields Created"
-
-   !Create DG Communicator arrays
-   if (inp%space_method == 'dg') then
-      call mod_mpi_communicator_create(par, mpic)
-   end if
-
-end subroutine initialize_fields
 
 !>@brief Create initial grid
 subroutine initialize_grid(G, inp, b, gg, par, mf, init)

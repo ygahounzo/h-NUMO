@@ -49,7 +49,7 @@ module mod_ape
     implicit none
 
     private
-    public :: ape_init, ape_stage, ape_energy, ape_on, ape_force, ape_force_btp, ape_force_btp_df
+    public :: ape_init, ape_free, ape_stage, ape_energy, ape_on, ape_force, ape_force_btp, ape_force_btp_df
 
     logical :: ape_on = .false.
     real, allocatable :: ape_force(:,:,:)     ! layer force at quad points (3,npoin_q,nlayers)
@@ -115,6 +115,25 @@ contains
         !$acc enter data copyin(ape_force, ape_force_btp, drho) create(zf, qf, lf, gf, sbuf, rbuf)
 
     end subroutine ape_init
+
+    !> Free the mesh-sized arrays (before a mesh adapt); ape_init allocates them again
+    subroutine ape_free()
+
+        implicit none
+
+        if (allocated(ape_force))        deallocate(ape_force)
+        if (allocated(ape_force_btp))    deallocate(ape_force_btp)
+        if (allocated(ape_force_btp_df)) deallocate(ape_force_btp_df)
+        if (allocated(zf))   deallocate(zf)
+        if (allocated(qf))   deallocate(qf)
+        if (allocated(lf))   deallocate(lf)
+        if (allocated(gf))   deallocate(gf)
+        if (allocated(drho)) deallocate(drho)
+        if (allocated(sbuf)) deallocate(sbuf)
+        if (allocated(rbuf)) deallocate(rbuf)
+        if (allocated(ireq)) deallocate(ireq)
+
+    end subroutine ape_free
 
     ! Force for the current stage state q_df (on the device).
     subroutine ape_stage(G, b, inp, mf, par, ref, tsp, alpha_mlswe, zbot_df, q_df)

@@ -19,7 +19,7 @@ module mod_initial_mlswe
         bot_topo_derivatives, &
         interpolate_pbprime_init, wind_stress_coriolis, &
         map_deriv, ssprk_coefficients, poslimiter, find_dry_elements, &
-        check_layer_thickness, check_btp_thickness, &
+        check_layer_thickness, check_btp_thickness, poslimiter_free, &
         bcl_itime
 
     private
@@ -133,6 +133,15 @@ module mod_initial_mlswe
         end do
         
     end subroutine bot_topo_derivatives
+
+    !> Free the element-sized poslimiter scratch (before a mesh adapt)
+    subroutine poslimiter_free()
+
+        implicit none
+
+        if (allocated(poslim_T)) deallocate(poslim_T)
+
+    end subroutine poslimiter_free
    
     !> Interpolate pressure perturbation from DOF to quadrature points
     subroutine interpolate_pbprime_init(pbprime_df_face, pbprime_df, b, G, inp, mf)

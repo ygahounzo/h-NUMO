@@ -150,6 +150,12 @@ module mod_input
       logical                :: amr_mark_threshold
       integer(C_INT32_T)     :: amr_num_neigh_iter
       logical                :: amr_mark_set2nc
+      real                   :: amr_adapt_time
+      real                   :: amr_adapt_interval
+      integer                :: amr_adapt_lvl
+      real                   :: amr_flow_tol
+      real                   :: amr_flow_tol_vel
+      real                   :: amr_flow_coarsen
 
       integer :: nel_root_h
       integer :: filter_tracers_flg  ! activates filter for tracer equations (inactive by default)
@@ -379,6 +385,12 @@ module mod_input
       logical                :: amr_mark_threshold=.false.
       integer(C_INT32_T)     :: amr_num_neigh_iter = 3
       logical                :: amr_mark_set2nc = .false.
+      real                   :: amr_adapt_time = -1.0  ! [time_scale units] >= 0: adapt the mesh at this time (to the flow with amr_flow_tol(_vel), else back to the start-up mesh); < 0 off
+      real                   :: amr_adapt_interval = 0.0 ! [time_scale units] > 0: adapt again every interval after amr_adapt_time
+      integer                :: amr_adapt_lvl = -1     ! flow-driven adapt: most levels above the base grid (>= 1)
+      real                   :: amr_flow_tol = 0.0      ! [m] > 0: flow-driven adapt: refine where an interface (or the free surface) varies by more than this over an element, up to amr_adapt_lvl levels above the base grid
+      real                   :: amr_flow_tol_vel = 0.0  ! [m/s] > 0: flow-driven adapt also where a layer velocity component varies by more than this over an element (layers thicker than max(dry_cutoff, h_cutoff1))
+      real                   :: amr_flow_coarsen = 0.25 ! coarsen where every variation is below amr_flow_coarsen times its tolerance
    
       integer               :: nel_root_h = 0
       integer               :: filter_tracers_flg = 0 !This flag activates the filter computation for the tracers equations (INactive by default)
@@ -520,7 +532,8 @@ module mod_input
          amr_mark_modes, &
          amr_mark_modes_use_baseline_decay, &
          amr_num_neigh_iter, &
-         amr_mark_set2nc, &
+         amr_mark_set2nc, amr_adapt_time, amr_adapt_lvl, &
+         amr_adapt_interval, amr_flow_tol, amr_flow_tol_vel, amr_flow_coarsen, &
          lread_bc, &
          lserial_grid_creation, lparallel_grid_creation, lwrite_grid_ascii,&
          refinement_levels_h, nel_root_h,&
@@ -775,6 +788,12 @@ module mod_input
       inp%amr_mark_threshold             = amr_mark_threshold
       inp%amr_num_neigh_iter             = amr_num_neigh_iter
       inp%amr_mark_set2nc                = amr_mark_set2nc
+      inp%amr_adapt_time                 = amr_adapt_time
+      inp%amr_adapt_lvl                  = amr_adapt_lvl
+      inp%amr_adapt_interval             = amr_adapt_interval
+      inp%amr_flow_tol                   = amr_flow_tol
+      inp%amr_flow_tol_vel               = amr_flow_tol_vel
+      inp%amr_flow_coarsen               = amr_flow_coarsen
       inp%nel_root_h                     = nel_root_h
       inp%filter_tracers_flg             = filter_tracers_flg
       inp%imass                          = imass

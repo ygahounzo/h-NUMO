@@ -54,7 +54,9 @@ module mod_initial
 
     end type initial
 
-    public :: mod_initial_create, initial, mod_initial_bed
+    public :: mod_initial_create, initial, mod_initial_bed, lsnap_guard
+
+    logical :: lsnap_guard = .true. ! stop if hanging-face snapping makes an initial layer negative
 
     private
 
@@ -213,6 +215,8 @@ module mod_initial
         inp%time_final = inp%time_final*inp%time_scale
         inp%time_restart = inp%time_restart*inp%time_scale
         inp%write_restart_time = inp%write_restart_time*inp%time_scale
+        if (inp%amr_adapt_time >= 0.0) inp%amr_adapt_time = inp%amr_adapt_time*inp%time_scale
+        inp%amr_adapt_interval = inp%amr_adapt_interval*inp%time_scale
 
     end subroutine mod_initial_create
 
@@ -317,9 +321,9 @@ module mod_initial
                 i0 = i0 + nvb
             end do
             call MPI_Allreduce(nneg, nneg_all, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
-            if (nneg_all > 0) then
-                if (irank == irank0) print '(a,i8,a)', ' hanging faces: ', nneg_all, &
-                    ' nodes get a negative layer thickness from the coarse face trace'
+            if (nneg_all > 0 .and. irank == irank0) print '(a,i8,a)', ' hanging faces: ', nneg_all, &
+                ' nodes get a negative initial layer thickness from the coarse face trace'
+            if (nneg_all > 0 .and. lsnap_guard) then
                 error stop 'hanging faces: a layer vanishes on the refinement boundary (outcrop); move the refined region'
             end if
 

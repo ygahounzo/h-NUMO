@@ -41,7 +41,7 @@ module mod_p4est
        mod_p4est_create, &
        mod_p4est_bcs, &
        mod_p4est_dimensions, &
-       mod_p4est_adapt, &
+       mod_p4est_adapt, mod_p4est_set_bed_ref, mod_p4est_set_indicator, &
        mod_p4est_out, &
        mod_p4est_finalize, &
        mod_p4est_dump_mesh, &
@@ -64,6 +64,7 @@ module mod_p4est
   integer, dimension(:),    allocatable :: refine_coarsen_elements
   ! bed (zbot) of the initial conditions on the unrefined grid, for nc_depth_band
   real,    dimension(:),    allocatable :: bed_ref
+  real,    dimension(:),    allocatable :: ind_elem ! flow indicator per element (flow-driven adapt)
 
 
   ! 1-D interpolation/projection matrices:
@@ -558,9 +559,8 @@ contains
     real :: x(b%nglx, b%ngly, b%nglz), y(b%nglx, b%ngly, b%nglz), z(b%nglx, b%ngly, b%nglz)
 
     real :: xmin, xmax, ymin, ymax, zmin, zmax, dmin, dmax
-    logical :: inband
 
-    integer :: i, j, k, ip, iref
+    integer :: i, j, k, ip
 
     do k=1, b%nglz
        do j=1, b%ngly
@@ -577,6 +577,38 @@ contains
     xmin = minval(x); xmax = maxval(x)
     ymin = minval(y); ymax = maxval(y)
     zmin = minval(z); zmax = maxval(z)
+
+    dmin = 0.0; dmax = 0.0
+    if (allocated(bed_ref)) then
+      dmin = huge(1.0); dmax = -huge(1.0)
+      do k=1, b%nglz
+        do j=1, b%ngly
+          do i=1, b%nglx
+            ip = G%intma(i, j, k, e)
+            dmin = min(dmin, -bed_ref(ip)); dmax = max(dmax, -bed_ref(ip))
+          end do
+        end do
+      end do
+    end if
+
+    init_ref_crit = ref_crit_bounds(inp, xmin, xmax, ymin, ymax, zmin, zmax, dmin, dmax, allocated(bed_ref))
+
+ end function init_ref_crit
+
+!--------------------------------------------------------------------!
+!>@brief Refinement levels (above the start-up grid) for a region with these
+!>       coordinate bounds and bed depth range: box and depth band
+!--------------------------------------------------------------------!
+  integer function ref_crit_bounds(inp, xmin, xmax, ymin, ymax, zmin, zmax, dmin, dmax, lband)
+
+    implicit none
+
+    type(input), intent(in) :: inp
+    real,        intent(in) :: xmin, xmax, ymin, ymax, zmin, zmax, dmin, dmax
+    logical,     intent(in) :: lband
+
+    logical :: inband
+    integer :: iref
 
     iref = 0
     if(.not. inp%nc_box_invert) then
@@ -606,25 +638,16 @@ contains
 
     ! depth band (nc_depth_band): only elements whose bed depth range meets the band;
     ! without a box (all limits 0) the band alone decides
-    if (allocated(bed_ref)) then
-      dmin = huge(1.0); dmax = -huge(1.0)
-      do k=1, b%nglz
-        do j=1, b%ngly
-          do i=1, b%nglx
-            ip = G%intma(i, j, k, e)
-            dmin = min(dmin, -bed_ref(ip)); dmax = max(dmax, -bed_ref(ip))
-          end do
-        end do
-      end do
+    if (lband) then
       inband = (dmax >= inp%nc_depth_band(1) .and. dmin <= inp%nc_depth_band(2))
       if (all((/ inp%xlim_min, inp%xlim_max, inp%ylim_min, inp%ylim_max, &
                  inp%zlim_min, inp%zlim_max /) == 0.0)) iref = max(1, inp%max_mesh_lvl)
       if (.not. inband) iref = 0
     end if
 
-    init_ref_crit = iref
+    ref_crit_bounds = iref
 
- end function init_ref_crit
+ end function ref_crit_bounds
 
 !--------------------------------------------------------------------!
 !>@brief Create 2D projection matrices
@@ -1055,6 +1078,11 @@ contains
     if (inp%amr_mark_threshold) then
       call mod_p4est_mark_threshold(G, inp, b, init, q, lvl)
     endif
+    if (allocated(ind_elem)) then
+      call mod_p4est_mark_elements_indicator(G, inp, b, lvl)
+    else if (inp%amr_mark_set2nc) then
+      call mod_p4est_mark_elements_region(G, inp, b, q, lvl)
+    endif
 
   end subroutine mod_p4est_mark_elements
 
@@ -1124,7 +1152,7 @@ contains
     ! (1) Get current levels !
     !------------------------!
     allocate(lvl_src(num_loc_elem))
-    call p8esttonuma_get_element_lvl(lvl_src, num_loc_elem)
+    call p4esttonuma_get_element_lvl(lvl_src, num_loc_elem)
 
     !----------------------------------!
     ! (2) Mark elements for refinement !
@@ -1136,15 +1164,15 @@ contains
     !----------------------------------------!
     ! (3) Coarsen, refine, and balance p4est !
     !----------------------------------------!
-    call p8esttonuma_mark_neighbors_p4est(num_neigh_iter)
-    call p8esttonuma_coarsen_refine_p4est(num_loc_elem)
+    call p4esttonuma_mark_neighbors_p4est(num_neigh_iter)
+    call p4esttonuma_coarsen_refine_p4est(num_loc_elem)
 
 
     !--------------------!
     ! (4) Get new levels !
     !--------------------!
     allocate(lvl_dst(num_loc_elem))
-    call p8esttonuma_get_element_lvl(lvl_dst, num_loc_elem)
+    call p4esttonuma_get_element_lvl(lvl_dst, num_loc_elem)
 
     !-----------------------!
     ! (5) Transfer solution !
@@ -1166,7 +1194,7 @@ contains
     !------------------------------------!
     ! (6) Get the new parallel partition !
     !------------------------------------!
-    call p8esttonuma_repartition(qid_src, qid_dst)
+    call p4esttonuma_repartition(qid_src, qid_dst)
 
     !-----------------------------------!
     ! (7) Parallel repartition solution !
@@ -1311,6 +1339,37 @@ contains
 
   end subroutine mod_p4est_adapt
 
+  !> Bed of the current mesh for the depth-band criterion (before a mesh adapt);
+  !> without bed: no depth band
+  subroutine mod_p4est_set_bed_ref(G, bed)
+
+    implicit none
+
+    type(grid), intent(in)           :: G
+    real,       intent(in), optional :: bed(G%npoin)
+
+    if (allocated(bed_ref)) deallocate(bed_ref)
+    if (.not. present(bed)) return
+    allocate(bed_ref(G%npoin))
+    bed_ref = bed
+
+  end subroutine mod_p4est_set_bed_ref
+
+  !> Flow indicator of each element for the next mesh adapt; without ind: none
+  subroutine mod_p4est_set_indicator(G, ind)
+
+    implicit none
+
+    type(grid), intent(in)           :: G
+    real,       intent(in), optional :: ind(G%nelem)
+
+    if (allocated(ind_elem)) deallocate(ind_elem)
+    if (.not. present(ind)) return
+    allocate(ind_elem(G%nelem))
+    ind_elem = ind
+
+  end subroutine mod_p4est_set_indicator
+
   subroutine mod_p4est_mark_elements_random(G, inp, q, lvl)
 
     use iso_c_binding, only: C_INT, C_INT8_T
@@ -1356,7 +1415,7 @@ contains
         hadapt(i) = max(0, hadapt(i))
       enddo
     endif
-    call p8esttonuma_mark_elements(hadapt)
+    call p4esttonuma_mark_elements(hadapt)
     deallocate(hadapt)
 
   end subroutine mod_p4est_mark_elements_random
@@ -1401,7 +1460,7 @@ contains
         hadapt(i) = max(0, hadapt(i))
       enddo
     endif
-    call p8esttonuma_mark_elements(hadapt)
+    call p4esttonuma_mark_elements(hadapt)
     deallocate(hadapt)
 
   end subroutine mod_p4est_mark_elements_max_min
@@ -1457,7 +1516,7 @@ contains
         hadapt(i) = max(0, hadapt(i))
       enddo
     endif
-    call p8esttonuma_mark_elements(hadapt)
+    call p4esttonuma_mark_elements(hadapt)
     deallocate(hadapt)
 
   end subroutine mod_p4est_mark_threshold
@@ -1721,11 +1780,57 @@ contains
         hadapt(i) = max(0, hadapt(i))
       enddo
     endif
-    call p8esttonuma_mark_elements(hadapt)
+    call p4esttonuma_mark_elements(hadapt)
     deallocate(hadapt)
 
   end subroutine mod_p4est_mark_elements_modes
 
+
+  !> Flow-driven marker on the element indicator (variation / tolerance): refine above 1
+  !> (up to amr_adapt_lvl levels above the base grid), coarsen below amr_flow_coarsen; never
+  !> below the floor: the start-up box / band levels with amr_mark_set2nc, else the base grid
+  subroutine mod_p4est_mark_elements_indicator(G, inp, b, lvl)
+
+    use iso_c_binding, only: C_INT, C_INT8_T
+
+    implicit none
+
+    type(grid),  intent(in) :: G
+    type(input), intent(in) :: inp
+    type(basis), intent(in) :: b
+
+    integer(C_INT8_T), dimension(:) :: lvl
+    integer(C_INT), dimension(:), allocatable :: hadapt
+    integer, dimension(:), allocatable :: lmin
+    integer :: e, lmax
+    integer, parameter :: P2N_HOLD = 100   ! "hold" flag, as in p4est.c
+
+    allocate(hadapt(G%nelem), lmin(G%nelem))
+    if (inp%amr_mark_set2nc) then
+      call region_target_levels(G, inp, b, lmin)
+    else
+      lmin = inp%refinement_levels_h
+    end if
+    lmax = inp%refinement_levels_h + inp%amr_adapt_lvl
+
+    do e = 1, G%nelem
+      hadapt(e) = 0
+      if (lvl(e) < lmin(e)) then
+        hadapt(e) = 1
+      else if (ind_elem(e) > 1.0 .and. lvl(e) < lmax) then
+        hadapt(e) = 1
+      else if (ind_elem(e) > 1.0) then
+        ! at the finest level already: keep it and its buffer rings
+        hadapt(e) = P2N_HOLD
+      else if (ind_elem(e) < inp%amr_flow_coarsen .and. lvl(e) > lmin(e)) then
+        hadapt(e) = -1
+      end if
+    end do
+
+    call p4esttonuma_mark_elements(hadapt)
+    deallocate(hadapt, lmin)
+
+  end subroutine mod_p4est_mark_elements_indicator
 
   subroutine mod_p4est_mark_elements_region(G, inp, b, q, lvl)
 
@@ -1740,26 +1845,82 @@ contains
     real, dimension(:, :), allocatable, intent(in):: q
     integer(C_INT8_T), dimension(:) :: lvl
     integer(C_INT), dimension(:), allocatable :: hadapt
-    integer :: i
+    integer, dimension(:), allocatable :: it
+    integer :: i, e
 
-    allocate(hadapt(G%nelem))
-    hadapt = 0
+    allocate(hadapt(G%nelem), it(G%nelem))
+    call region_target_levels(G, inp, b, it)
 
-    do i = 1, G%nelem
-      if (lvl(i) < inp%max_mesh_lvl) then
-        hadapt(i) = init_ref_crit(G, inp, b, i)
-      endif
+    ! one level per adapt towards the target level: refine below it, coarsen above it
+    do e = 1, G%nelem
+      hadapt(e) = sign(1, it(e) - int(lvl(e)))
+      if (it(e) == int(lvl(e))) hadapt(e) = 0
     enddo
+    deallocate(it)
 
     if(init_refine) then
       do i = 1, G%nelem
         hadapt(i) = max(0, hadapt(i))
       enddo
     endif
-    call p8esttonuma_mark_elements(hadapt)
+    call p4esttonuma_mark_elements(hadapt)
     deallocate(hadapt)
 
   end subroutine mod_p4est_mark_elements_region
+
+  !> Target level of each element as at start-up: the box / depth-band test on the
+  !> element's base element (its ancestor on the start-up grid, level
+  !> refinement_levels_h), with the bounds of the base element gathered from its leaves
+  !> over all ranks
+  subroutine region_target_levels(G, inp, b, it)
+
+    use iso_c_binding, only: C_INT32_T
+
+    implicit none
+
+    type(grid),  intent(in)  :: G
+    type(input), intent(in)  :: inp
+    type(basis), intent(in)  :: b
+    integer,     intent(out) :: it(G%nelem)
+
+    integer(C_INT32_T), dimension(:), allocatable :: base
+    integer(C_INT32_T) :: nelem_c, l0, nbase
+    real, dimension(:,:), allocatable :: lo, hi
+    integer :: i, j, k, e, ip, ierr
+
+    nelem_c = G%nelem
+    l0      = inp%refinement_levels_h
+    allocate(base(G%nelem))
+    call p4esttonuma_get_element_base(base, nelem_c, l0, nbase)
+
+    allocate(lo(4, nbase), hi(4, nbase))
+    lo = huge(1.0); hi = -huge(1.0)
+    do e = 1, G%nelem
+      do k = 1, b%nglz
+        do j = 1, b%ngly
+          do i = 1, b%nglx
+            ip = G%intma(i, j, k, e)
+            lo(1:3, base(e)) = min(lo(1:3, base(e)), G%coord(1:3, ip))
+            hi(1:3, base(e)) = max(hi(1:3, base(e)), G%coord(1:3, ip))
+            if (allocated(bed_ref)) then
+              lo(4, base(e)) = min(lo(4, base(e)), -bed_ref(ip))
+              hi(4, base(e)) = max(hi(4, base(e)), -bed_ref(ip))
+            end if
+          end do
+        end do
+      end do
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, lo, 4*nbase, MPI_PRECISION, MPI_MIN, MPI_COMM_WORLD, ierr)
+    call MPI_Allreduce(MPI_IN_PLACE, hi, 4*nbase, MPI_PRECISION, MPI_MAX, MPI_COMM_WORLD, ierr)
+
+    do e = 1, G%nelem
+      it(e) = int(l0) + ref_crit_bounds(inp, lo(1, base(e)), hi(1, base(e)), lo(2, base(e)), hi(2, base(e)), &
+                                        lo(3, base(e)), hi(3, base(e)), lo(4, base(e)), hi(4, base(e)), &
+                                        allocated(bed_ref))
+    enddo
+    deallocate(base, lo, hi)
+
+  end subroutine region_target_levels
 
   subroutine mod_p4est_barycentric_weights(ra, wa)
     implicit none
@@ -1880,6 +2041,12 @@ contains
     project(:, :, 1) = matmul(MI, matmul(transpose(interp(:, :, 1)), M)) / 2
     project(:, :, 2) = matmul(MI, matmul(transpose(interp(:, :, 2)), M)) / 2
 
+    ! one point (2D grid, z direction): no split, identity
+    if (Nrp == 1) then
+      interp  = 1.0
+      project = 1.0
+    end if
+
     ! Free up the memory we used
     deallocate(wa)
     deallocate(ra_b)
@@ -1909,7 +2076,7 @@ contains
     integer :: ix, iy, iz
     integer :: jx, jy, jz
     integer :: cx, cy, cz
-    integer :: nx, ny, nz, np
+    integer :: nx, ny, nz, np, ncz
     integer :: f, nf
     real, dimension(:, :), allocatable :: qx, qxy
 
@@ -1919,6 +2086,9 @@ contains
     nz=b%nglz
     np = nx * ny * nz
     nf = size(q_dst, 1)
+    ! 2D (one node in z, quadtree): 4 children, identity in z
+    ncz = 1
+    if (nz > 1) ncz = 2
 
     allocate(qx(nf, np))
     allocate(qxy(nf, np))
@@ -1950,7 +2120,7 @@ contains
       elseif (lvl_src(k_src) < lvl_dst(k_dst)) then
 
         ! loop over children
-        do cz = 1, 2
+        do cz = 1, ncz
           do cy = 1, 2
             do cx = 1, 2
 
@@ -2029,7 +2199,7 @@ contains
           enddo
         enddo
         ! loop over children
-        do cz = 1, 2
+        do cz = 1, ncz
           do cy = 1, 2
             do cx = 1, 2
 
