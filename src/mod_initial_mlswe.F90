@@ -54,7 +54,8 @@ module mod_initial_mlswe
         integer :: e,I, m,n,Iq
         real :: depth, x, y, r, xm, yl, hi
 
-        ! Initialize output arrays
+        ! Initialize output arrays (zbot is accumulated below)
+        zbot = 0.0
 
         do e = 1, G%nelem
             do jquad = 1, b%nqy
