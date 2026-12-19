@@ -5,9 +5,9 @@ file_num_end = 100;       % end animating with this file number
 delta_file_num = 1;      % what is the skip between the file numbers
                           % (must match the actual file numbers)
 
-name_root = './bump/mlswe';
+name_root = './'; % make sure to put the correct path to your output files
 
-save_folder = './Ani_bump2';
+save_folder = './Animation'; % directory to save the animation
 
 if ~exist(save_folder, 'dir')
     mkdir(save_folder);
@@ -20,14 +20,14 @@ ii = 0;
 ilayer = 1;
 nd_view = 2;
 
-name_fortran_data_file = [name_root, sprintf('%04d', 0)];
+name_fortran_data_file = [name_root, sprintf('mlswe%04d', 0)];
 
 [npoin,pb,ubp,vbp,dp_df,udp_df,vdp_df,coord,z] = load_data(name_fortran_data_file);
 
 fig = figure('Position',[1 1 1600 1200]);
 % fig = figure('units','inches','Position',[10 10 8 4]);
 
-f = sprintf('%s/bump_layer',save_folder);
+f = sprintf('%s/bump_2layers',save_folder);
 
 myVideo = VideoWriter(f,'MPEG-4'); %open video file
 myVideo.FrameRate = 10; 
@@ -40,7 +40,7 @@ for ifile = file_num_start:delta_file_num:file_num_end
     nstep = ifile;
 
     %READ DATA FROM MATLAB OUTPUT FILE
-    name_fortran_data_file = [name_root, sprintf('%04d', ifile)];
+    name_fortran_data_file = [name_root, sprintf('mlswe%04d', ifile)];
     [npoin,pb,ubp,vbp,dp_df,udp_df,vdp_df,coord,z,dt,nk] = load_data(name_fortran_data_file);
 
     %Plot Exact Solution

@@ -24,7 +24,7 @@ res = 20; % grid resolution
 
 ii = 0;
 
-name_root = './Double_gyre/'; % make sure to put the correct path to your output files
+name_root = './'; % make sure to put the correct path to your output files
 
 save_folder = sprintf('./EKE');
 

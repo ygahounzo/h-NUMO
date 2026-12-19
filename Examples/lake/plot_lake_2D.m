@@ -9,7 +9,7 @@ file_num_end = 108;       % end animating with this file number
 delta_file_num = 10;      % what is the skip between the file numbers
                           % (must match the actual file numbers)
 
-name_root = './lake/mlswe';
+name_root = './';
 
 ii = 0;
 
@@ -23,7 +23,7 @@ for ifile = file_num_start:delta_file_num:file_num_end
     nstep = ifile;
 
     %READ DATA FROM MATLAB OUTPUT FILE
-    name_fortran_data_file = [name_root, sprintf('%04d', ifile)];
+    name_fortran_data_file = [name_root, sprintf('mlswe%04d', ifile)];
 
     [npoin,pb,ub,vb,dp,u,v,coord,z,nk] = load_data(name_fortran_data_file);
 

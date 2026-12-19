@@ -11,10 +11,10 @@ n = ceil(file_num_end/delta_file_num) + 1;
 
 fig = figure('units','inches','Position',[10 10 8 5]);
 
-name_root = './lake/mlswe';
+name_root = './';
 ifile = 108;
 
-name_fortran_data_file = [name_root, sprintf('%04d', ifile)];
+name_fortran_data_file = [name_root, sprintf('mlswe%04d', ifile)];
 [npoin,pb,ub,vb,dp,u,v,coord,z,dt,nk] = load_data(name_fortran_data_file);
 
 xmin=min(coord(1,:)); xmax=max(coord(1,:));

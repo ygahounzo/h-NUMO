@@ -9,7 +9,7 @@ lim_eke = 400; % limit for EKE
 
 ilayer = 1;  % layer to visualize
 
-name_root = sprintf('./EKE/eke_%dkm_l%d',res,ilayer);
+name_root = sprintf('./EKE/eke_%dkm_l%d',res,ilayer); % make sure to put the correct path
 
 [idm,jdm,mke_numo,eke_numo] = load_data_eke(name_root);
 

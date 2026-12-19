@@ -11,7 +11,7 @@ nop = 4; % polynomial order
         
 % 20 km
 res = 20; % grid resolution
-name_root = sprintf('./KE/ke_numo_20km');  % numo ke
+name_root = sprintf('./KE/ke_numo_20km');  % numo ke (make sure to put your correct path)
 
 [Time,ke_numo_l1,ke_numo_l2,ket_numo] = load_data_ke(name_root);
 

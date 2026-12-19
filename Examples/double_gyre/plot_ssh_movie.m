@@ -17,7 +17,7 @@ idm = 101; % number of grid points in x
 jdm = 101; % number of grid points in y
 kdm = 2;  % number of layers
 
-name_root = sprintf('./NUMO_SSH/ssh_numo/numo');  % numo  
+name_root = sprintf('./NUMO_SSH/ssh_numo/numo');  % % make sure to put your correct path
 
 save_folder = './SSH_movie';
 

@@ -33,7 +33,7 @@ if ~exist(save_folder, 'dir')
     mkdir(save_folder);
 end
 
-name_root = './Double_gyre/'; % make sure to put the correct path to your output files
+name_root = './'; % make sure to put the correct path to your output files
 
 ii = 0;
 

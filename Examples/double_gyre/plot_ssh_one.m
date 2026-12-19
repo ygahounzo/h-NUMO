@@ -15,15 +15,9 @@ nlayers = 2; % total number of layers
 res = 20; % grid resolution
 year = 20; % snapshot at that year
 
-save_folder = './SSH';
-
-if ~exist(save_folder, 'dir')
-    mkdir(save_folder);
-end
-
 ifile = 36*year;
    
-name_root = sprintf('./NUMO_SSH/ssh_numo/numo');  % numo       
+name_root = sprintf('./NUMO_SSH/ssh_numo/numo');  % make sure to put your correct path
 
 num_level = 20;
 levels = -0.26:0.02:0.26;

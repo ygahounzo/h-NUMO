@@ -13,7 +13,7 @@ nop = 4; % polynomial order
 nu = 50; % viscosity
 Ne = 25; % number of elements 
 
-name_root = './Double_gyre/';
+name_root = './'; % make sure to put the correct path to your output files
 
 ii = 0;
 
