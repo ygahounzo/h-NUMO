@@ -29,6 +29,7 @@ module mod_constants
     real(kind=r8), parameter :: earth_rad = 6.37122e6_r8  !Average Earth Radius
     real(kind=r8)            :: gravity   = 9.80616_r8
     real(kind=r8), parameter :: Ck        = 0.15_r8       !Smagorinsky constant
+
   
     ! Derived constants
     real(kind=r8) :: earth_radius, pi

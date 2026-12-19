@@ -259,13 +259,18 @@ static int refine_uniform_fn(p4est_t *p4est, p4est_topidx_t which_tree,
   return (int)quadrant->level < refine_level;
 }
 
+/* Refinement flag value "hold": keep the element (no coarsening of its family), do not
+ * refine it, and hold its neighbours too in mark_neighbors (buffer rings around elements
+ * already at the finest level). Must match P2N_HOLD in mod_p4est.F90. */
+#define P2N_HOLD 100
+
 /*Function returns a refinement flag which is stored in quadrant user_data*/
 static int refine_list_fn(p4est_t *p4est, p4est_topidx_t which_tree,
                           p4est_quadrant_t *quadrant)
 {
   user_data_t *data = (user_data_t *)quadrant->p.user_data;
 
-  return (int)(data->iref > 0);
+  return (int)(data->iref > 0 && data->iref != P2N_HOLD);
 }
 
 /*Function returns a coarsening flag which is stored in quadrant user_data*/
@@ -1207,6 +1212,11 @@ void P2N_FUN(fill_data)(int *nnop, double *xgl, int *nis_dg, int *iboundary,
   int is_dg = *nis_dg;
   int read_external = *read_external_grid_flg;
 
+  /* The boundary table is freed at the end of each call; a refined mesh built
+   * from the stored forest (non-conforming) comes through here again */
+  if (read_external && bc_data == NULL)
+    bc_data = p4est_bc_read_inp("EXTERNAL_MESH.inp");
+
   int is_restoring = *lrestoring_sponge;
 
   /* Create the ghost layer to learn about parallel neighbors. */
@@ -1865,6 +1875,7 @@ void P2N_FUN(fill_data)(int *nnop, double *xgl, int *nis_dg, int *iboundary,
     free(bc_data->bc_physical_type);
     free(bc_data->bc_to_vertex);
     free(bc_data);
+    bc_data = NULL;
   }
 
   // Following is for multirate only
@@ -2093,6 +2104,7 @@ static void mark_neighbors_corner_fun(p4est_iter_corner_info_t *info,
   sc_array_t *sides = &(info->sides);
   p4est_iter_corner_side_t *side;
   int iref = 0;
+  int ihold = 0;
   int oref = 0;
   int8_t lvl = 0;
 
@@ -2104,23 +2116,32 @@ static void mark_neighbors_corner_fun(p4est_iter_corner_info_t *info,
     else
       oref = ((user_data_t *)side->quad->p.user_data)->oref;
 
-    if (oref > 0)
+    if (oref == P2N_HOLD)
+    {
+      ihold = 1;
+    }
+    else if (oref > 0)
     {
       iref = 1;
       lvl = side->quad->level > lvl ? side->quad->level : lvl;
     }
   }
 
-  if (iref > 0)
+  if (iref > 0 || ihold > 0)
     for (int k = 0; k < sides->elem_count; ++k)
     {
       side = p4est_iter_cside_array_index_int(sides, k);
       if (side->is_ghost)
         continue;
-      if (lvl >= side->quad->level)
+      user_data_t *qdata = side->quad->p.user_data;
+      if (iref > 0 && lvl >= side->quad->level)
       {
-        user_data_t *qdata = side->quad->p.user_data;
         qdata->iref = 1;
+      }
+      else if (ihold > 0 && qdata->iref <= 0)
+      {
+        /* neighbour of an element held at the finest level: keep it */
+        qdata->iref = P2N_HOLD;
       }
     }
 }
@@ -2268,6 +2289,47 @@ void P2N_FUN(get_element_lvl)(int8_t *lvl, int32_t *N)
                 NULL
 #endif
   );
+}
+
+/* Base element of each local quadrant: its ancestor at level l0 (the level of the
+   start-up grid), numbered 1..nbase over all trees (tree-major, Morton order inside) */
+static void get_elm_base(p4est_iter_volume_info_t *info, void *user_data)
+{
+  void **data = user_data;
+
+  int *k = (int *)data[0];
+  int32_t *base = (int32_t *)data[1];
+  int l0 = *(int *)data[2];
+
+  p4est_quadrant_t a;
+  if (info->quad->level > l0)
+    p4est_quadrant_ancestor(info->quad, l0, &a);
+  else
+    a = *info->quad;
+
+  base[*k] = (int32_t)((int64_t)info->treeid * ((int64_t)1 << (P4EST_DIM * l0)) +
+                       (int64_t)p4est_quadrant_linear_id(&a, l0)) + 1;
+
+  ++(*k);
+}
+void P2N_FUN(get_element_base)(int32_t *base, int32_t *N, int32_t *l0, int32_t *nbase)
+{
+  p4est_t *p4est = stored_p4est;
+
+  if (*N != p4est->local_num_quadrants)
+    SC_ABORT("invalid array size");
+
+  int k = 0;
+  int lev = (int)*l0;
+  void *data[] = {&k, base, &lev};
+  p4est_iterate(p4est, NULL, data, get_elm_base, NULL, NULL
+#ifdef P4_TO_P8
+                ,
+                NULL
+#endif
+  );
+
+  *nbase = (int32_t)((int64_t)p4est->connectivity->num_trees << (P4EST_DIM * lev));
 }
 
 void P2N_FUN(repartition)(int64_t *qid_src, int64_t *qid_dst)

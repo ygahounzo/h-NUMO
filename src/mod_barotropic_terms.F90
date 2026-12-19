@@ -1,479 +1,424 @@
 ! ================================================================================================
 ! This module contains the routines for the barotropic flux terms
-!   Author: Yao Gahounzo 
-!   Computing PhD 
+!   Author: Yao Gahounzo
+!   Computing PhD
 !   Boise State University
 !   Date: March 27, 2023
 ! ================================================================================================
 
 module mod_barotropic_terms
 
-    
-    use mod_grid, only: npoin_q, nface, intma_dg_quad
-    use mod_basis, only: nqx, nqy, nqz, nq
-    use mod_input, only: nlayers
-        
     implicit none
 
     public :: &
                 btp_mom_boundary_df, &
-                compute_gradient_uv, btp_extract_df, btp_extract_face, &
-                btp_bcl_coeffs_qdf, compute_gradient_uv_q
+                btp_bcl_coeffs_qdf, &
+                btp_terms_free
+
+    logical :: wall_set  = .false.   ! wall faces counted
+    logical :: has_walls = .false.   ! mesh has wall faces (er = -4 or -2)
+
+    ! Node-gradient weights of btp_bcl_coeffs_qdf, GPU copy with the node fastest so the
+    ! threads (nodes) read consecutive addresses: dh_nod(Iq,ip,1:3) = d psi_ip/dx, dy, dz at
+    ! node Iq, the sums of the tsp%dpsid*_df tables that kernel formed (1.5 GB at 128x128)
+    real, allocatable, dimension(:,:,:), private :: dh_nod
 
     contains
 
-    subroutine btp_extract_df(qb_df_face, qb_df)
+    subroutine btp_mom_boundary_df(G, b, mf, init, inp, qb)
 
-        use mod_basis, only: nglx, ngly, nqx, nqy, nqz, ngl, nq, psiq
-        use mod_grid, only:  npoin, intma, nface, face
-        use mod_face, only: imapl, imapr, normal_vector
+        use mod_basis,    only: basis
+        use mod_grid,     only: grid
+        use mod_face,     only: face_CS
+        use mod_initial,  only: initial
+        use mod_input,    only: input
 
         implicit none
 
-        real, intent(inout) :: qb_df_face(4,2,ngl,nface)
-        real, intent(in) :: qb_df(4,npoin)
+        type(grid),    intent(in)    :: G
+        type(basis),   intent(in)    :: b
+        type(face_CS), intent(in)    :: mf
+        type(initial), intent(in)    :: init
+        type(input),   intent(in)    :: inp
 
-        integer :: iface, ilr, iquad,jquad, n, m, il, jl, ir, jr, el, er, ilocl, ilocr, I,kl,kr
-        real :: un, nx, ny, hi
-      
-        ! Compute values of certain barotropic functions at quadrature points
-        ! in each cell and endpoints of each cell, at barotropic
-        ! time level m+1.
-        ! The values at endpoints should be interpreted as one-sided limits.
-      
-        ! In the case of  pbub,  pbvb,  and  pbpert,  use degrees of freedom 
-        ! and basis functions.  In the case of  ub  and  vb,  use division.
-      
-        qb_df_face = 0.0
-      
-        ! Evaluate  pbub  and  pbvb.
-        do iface = 1, nface                  !i specifies the grid cell
+        real, intent(inout) :: qb(inp%nvar_btp,G%npoin)
 
-            !Store Left Side Variables
-            el = face(7,iface)
-            er = face(8,iface)
+        integer :: iface, il, jl, el, er, I, kl, n
+        real :: nx, ny, nz, unl
+        logical :: has_w
 
-            do n = 1,ngl
+        has_w = (inp%nvar_btp == 5) ! sphere: w carried
 
-                ! Left
-                il=imapl(1,n,1,iface)
-                jl=imapl(2,n,1,iface)
-                kl=imapl(3,n,1,iface)
-                I=intma(il,jl,kl,el)
+        ! Wall faces of the mesh, counted once (the sphere has none)
+        if (.not. wall_set) then
+            has_walls = any(G%face(8,1:G%nface) == -4 .or. G%face(8,1:G%nface) == -2)
+            wall_set  = .true.
+        end if
 
-                qb_df_face(1:4,1,n,iface) = qb_df(1:4,I)
+        ! Walls (the radial momentum on the sphere is removed in the SSPRK update)
+        if (has_walls) then
+            !$acc parallel loop default(present) async(1) present(G%face, G%intma, mf%imapl, mf%normal_vector, qb) &
+            !$acc    private(il, jl, kl, el, er, I, nx, ny, nz, unl) firstprivate(has_w)
+            do iface = 1, G%nface
 
-                if(er > 0) then
+                el = G%face(7,iface)
+                er = G%face(8,iface)
 
-                    ! Right
-                    ir=imapr(1,n,1,iface)
-                    jr=imapr(2,n,1,iface)
-                    kr=imapr(3,n,1,iface)
-                    I=intma(ir,jr,kr,er)
+                if (er == -4) then
+                    !$acc loop seq
+                    do n = 1, b%ngl
+                        il = mf%imapl(1,n,1,iface)
+                        jl = mf%imapl(2,n,1,iface)
+                        kl = mf%imapl(3,n,1,iface)
+                        I  = G%intma(il,jl,kl,el)
+                        nx = mf%normal_vector(1,n,1,iface)
+                        ny = mf%normal_vector(2,n,1,iface)
+                        nz = 0.0
+                        if (has_w) nz = mf%normal_vector(3,n,1,iface)
+                        unl = qb(3,I)*nx + qb(4,I)*ny
+                        if (has_w) unl = unl + qb(5,I)*nz
+                        !$acc atomic update
+                        qb(3,I) = qb(3,I) - unl*nx
+                        !$acc atomic update
+                        qb(4,I) = qb(4,I) - unl*ny
+                        if (has_w) then
+                            !$acc atomic update
+                            qb(5,I) = qb(5,I) - unl*nz
+                        end if
+                    end do
 
-                    qb_df_face(1:4,2,n,iface) = qb_df(1:4,I)
-                else
+                elseif (er == -2) then
+                    !$acc loop seq
+                    do n = 1, b%ngl
+                        il = mf%imapl(1,n,1,iface)
+                        jl = mf%imapl(2,n,1,iface)
+                        kl = mf%imapl(3,n,1,iface)
+                        I  = G%intma(il,jl,kl,el)
+                        !$acc atomic write
+                        qb(3,I) = 0.0
+                        !$acc atomic write
+                        qb(4,I) = 0.0
+                        if (has_w) then
+                            !$acc atomic write
+                            qb(5,I) = 0.0
+                        end if
+                    end do
+                end if
+            end do
+            !$acc end parallel loop
+        end if
 
-                    qb_df_face(1:4,2,n,iface) = qb_df_face(1:4,1,n,iface)
+        ! Solid body rotation: momentum direction from the initial wind field
+        if (has_w .and. trim(inp%test_case) == 'solid_body') then
+            !$acc parallel loop default(present) async(1) present(qb, init%qb_df)
+            do I = 1, G%npoin
+                qb(3,I) = (init%qb_df(3,I)/init%qb_df(1,I)) * qb(1,I)
+                qb(4,I) = (init%qb_df(4,I)/init%qb_df(1,I)) * qb(1,I)
+                qb(5,I) = (init%qb_df(5,I)/init%qb_df(1,I)) * qb(1,I)
+            end do
+            !$acc end parallel loop
+        end if
 
-                    if(er == -4) then
+    end subroutine btp_mom_boundary_df
 
-                        nx = normal_vector(1,n,1,iface)
-                        ny = normal_vector(2,n,1,iface)
+    subroutine btp_bcl_coeffs_qdf(G, inp, b, tsp, bcl, btp, qprime_df, alpha_mlswe, pbprime_df)
 
-                        un = nx*qb_df_face(3,1,n,iface) + ny*qb_df_face(4,1,n,iface)
+        ! Layer coefficients of the barotropic fluxes and pressure (btp%bcl_*),
+        ! once per stage (qprime_df is fixed in the sub-cycle)
 
-                        qb_df_face(3,2,n,iface) = qb_df_face(3,1,n,iface) - 2.0*un*nx
-                        qb_df_face(4,2,n,iface) = qb_df_face(4,1,n,iface) - 2.0*un*ny
+        use mod_grid,      only: grid
+        use mod_input,     only: input
+        use mod_basis,     only: basis
+        use mod_constants, only: gravity
+        use mod_tensor,    only: tensor_CS
+        use mod_variables, only: bcl_CS, btp_CS
 
-                    elseif(er == -2) then 
-                        qb_df_face(3:4,2,n,iface) = -qb_df_face(3:4,1,n,iface)
-                        
+        implicit none
+
+        type(grid),      intent(in)    :: G
+        type(input),     intent(in)    :: inp
+        type(basis),     intent(in)    :: b
+        type(tensor_CS), intent(in)    :: tsp
+        type(bcl_CS),    intent(inout) :: bcl
+        type(btp_CS),    intent(inout) :: btp
+
+        real, dimension(inp%nvar_bcl,G%npoin,inp%nlayers), intent(in) :: qprime_df
+        real, dimension(inp%nlayers),           intent(in) :: alpha_mlswe
+        real, dimension(G%npoin),               intent(in) :: pbprime_df
+
+        integer :: Iq, ip, k, npoin_l, nlayers_l, npts_l, npoin_q_l, I
+        integer :: I0, n, m, ie, ir, iqx, iqy, nglx_l, ngly_l, nqx_l, nqe_l
+        real :: du_dx, du_dy, du_dz, dv_dx, dv_dy, dv_dz, dw_dx, dw_dy, dw_dz
+        real :: dhdx, dhdy, dhdz, dpp
+        real :: btg(9), pbps
+        real :: pprime_k, pprime_k1
+        real :: H_b, H_bclq, flux(3,3), pbq, hi, dry_k
+        real :: pp_k, up_k, vp_k, wp_k
+        real :: pbl_l, dbot, wbl, ubl, vbl, wwbl, pk, uk, vk, wk   ! bottom-boundary-layer drag average
+        logical :: has_w, bbl_l
+
+        npoin_l   = G%npoin
+        npoin_q_l = G%npoin_q
+        nlayers_l = inp%nlayers
+        npts_l    = b%npts
+        nglx_l    = b%nglx
+        ngly_l    = b%ngly
+        nqx_l     = b%nqx
+        nqe_l     = b%nqx * b%nqy * b%nqz
+        has_w     = (inp%nvar_bcl == 4) ! sphere: w carried
+
+        ! DG (CG is refused in mod_input): the npts nodes of element ie are (ie-1)*npts + ip,
+        ! ip = n + (m-1)*nglx, so tsp%index_df and tsp%indexq are this arithmetic, and
+        ! tsp%psih(ip,Iq) = psiqx(n,iqx)*psiqy(m,iqy) (mod_tensor)
+        ! Bottom boundary layer (hbbl_mlswe) in pressure, as the layer split of the stress
+        ! (tempbot, mod_create_rhs_mlswe)
+        bbl_l     = (inp%botfr /= 0)
+        pbl_l     = (gravity/alpha_mlswe(nlayers_l)) * inp%hbbl_mlswe
+
+        ! Node-gradient weights, node fastest (first call)
+        if (.not. allocated(dh_nod)) then
+            allocate(dh_nod(npoin_l, npts_l, 3))
+            !$acc enter data create(dh_nod)
+
+            !$acc parallel loop collapse(2) async(1) default(present) gang vector &
+            !$acc    present(dh_nod, tsp%dpsidx_df, tsp%dpsidy_df, tsp%dpsidz_df,  &
+            !$acc            tsp%dpsidz_df_x, tsp%dpsidz_df_y, tsp%dpsidz_df_z)    &
+            !$acc    firstprivate(npoin_l, npts_l, has_w)
+            do ip = 1, npts_l
+                do Iq = 1, npoin_l
+                    if (has_w) then
+                        dh_nod(Iq,ip,1) = tsp%dpsidx_df(ip,Iq) + tsp%dpsidz_df_x(ip,Iq)
+                        dh_nod(Iq,ip,2) = tsp%dpsidy_df(ip,Iq) + tsp%dpsidz_df_y(ip,Iq)
+                        dh_nod(Iq,ip,3) = tsp%dpsidz_df(ip,Iq) + tsp%dpsidz_df_z(ip,Iq)
+                    else
+                        dh_nod(Iq,ip,1) = tsp%dpsidx_df(ip,Iq)
+                        dh_nod(Iq,ip,2) = tsp%dpsidy_df(ip,Iq)
+                        dh_nod(Iq,ip,3) = 0.0
                     end if
-                end if
+                end do
             end do
-        end do 
-      
-    end subroutine btp_extract_df 
+            !$acc end parallel loop
+        end if
 
-    subroutine btp_extract_face(qb_face, qb_df_face)
+        ! One thread per node
+        !$acc parallel loop async(1) default(present) gang vector         &
+        !$acc    present(bcl%dpprime_visc, bcl%dpp_graduvw, bcl%dpp_uvp,  &
+        !$acc            btp%btp_dpp_graduvw,                             &
+        !$acc            btp%pbprime_visc, qprime_df, dh_nod)             &
+        !$acc    firstprivate(npoin_l, nlayers_l, npts_l, has_w)          &
+        !$acc    private(dhdx, dhdy, dhdz, dpp,                           &
+        !$acc            du_dx, du_dy, du_dz, dv_dx, dv_dy, dv_dz,        &
+        !$acc            dw_dx, dw_dy, dw_dz,                             &
+        !$acc            btg, pbps, I, I0)
+        do Iq = 1, npoin_l
+            btg = 0.0; pbps = 0.0
+            I0  = ((Iq - 1)/npts_l)*npts_l          ! first node of the element, minus 1
+            !$acc loop seq
+            do k = 1, nlayers_l
+                dpp = qprime_df(1,Iq,k)
+                bcl%dpprime_visc(Iq,k) = dpp
 
-        use mod_basis, only: nglx, ngly, nqx, nqy, nqz, ngl, nq, psiq
-        use mod_grid, only:  npoin, intma, nface, face
-        use mod_face, only: imapl, imapr, normal_vector_q
-
-        implicit none
-
-        real, intent(out) :: qb_face(4,2,nq,nface)
-        real, intent(in) :: qb_df_face(4,2,ngl,nface)
-
-        integer :: iface, ilr, iquad,jquad, n, m, il, jl, ir, jr, el, er, ilocl, ilocr, I,kl,kr
-        real :: un, nx, ny, hi
-
-        ! Compute values of certain barotropic functions at quadrature points
-        ! in each cell and endpoints of each cell, at barotropic
-        ! time level m+1.
-        ! The values at endpoints should be interpreted as one-sided limits.
-      
-        ! In the case of  pbub,  pbvb,  and  pbpert,  use degrees of freedom 
-        ! and basis functions.  In the case of  ub  and  vb,  use division.
-      
-        qb_face = 0.0
-      
-        ! Evaluate  pbub  and  pbvb.
-        do iface = 1, nface                  !i specifies the grid cell
-
-            !Store Left Side Variables
-            el = face(7,iface)
-            er = face(8,iface)
-
-            do iquad = 1,nq
-                ! Left
-                do n = 1,ngl
-
-                    hi = psiq(n,iquad)
-
-                    il=imapl(1,n,1,iface)
-                    jl=imapl(2,n,1,iface)
-                    kl=imapl(3,n,1,iface)
-                    I=intma(il,jl,kl,el)
-
-                    qb_face(1:4,1,iquad,iface) = qb_face(1:4,1,iquad,iface) &
-                                                + hi*qb_df_face(1:4,1,n,iface)
-                end do 
-                ! Right
-                if(er > 0) then
-                    do n = 1,ngl
-
-                        hi = psiq(n,iquad)
-
-                        ir=imapr(1,n,1,iface)
-                        jr=imapr(2,n,1,iface)
-                        kr=imapr(3,n,1,iface)
-                        I=intma(ir,jr,kr,er)
-
-                        qb_face(1:4,2,iquad,iface) = qb_face(1:4,2,iquad,iface) &
-                                                    + hi*qb_df_face(1:4,2,n,iface)
-                    end do 
-
-                end if
-            end do
-        end do 
-      
-    end subroutine btp_extract_face
-
-    subroutine btp_mom_boundary_df(qb)
-
-        use mod_basis, only: nglx, ngly, nqx, nqy, nqz, ngl,nq
-        use mod_grid, only:  npoin, intma, nface, face,mod_grid_get_face_nq
-        use mod_initial, only: pbprime_face
-        use mod_face, only: imapl, imapr, normal_vector
-
-        implicit none
-
-        real, intent(inout) :: qb(2,npoin)
-
-        integer :: iface, ilr, m, il, jl, el, er, ilocl, ilocr, I, kl
-        integer :: bcflag, n
-        real :: nx, ny, unl, upnl
-
-        do iface = 1, nface                  !i specifies the grid cell
-
-            !Store Left Side Variables
-            el = face(7,iface)
-            er = face(8,iface)
-
-            if(er == -4) then
-                do n = 1, ngl
-
-                    il=imapl(1,n,1,iface)
-                    jl=imapl(2,n,1,iface)
-                    kl=imapl(3,n,1,iface)
-                    I=intma(il,jl,kl,el)
-
-                    nx = normal_vector(1,n,1,iface)
-                    ny = normal_vector(2,n,1,iface)
-
-                    unl = qb(1,I)*nx + qb(2,I)*ny
-                    qb(1,I) = qb(1,I) - unl*nx
-                    qb(2,I) = qb(2,I) - unl*ny
+                du_dx = 0.0; du_dy = 0.0; du_dz = 0.0
+                dv_dx = 0.0; dv_dy = 0.0; dv_dz = 0.0
+                dw_dx = 0.0; dw_dy = 0.0; dw_dz = 0.0
+                !$acc loop seq
+                do ip = 1, npts_l
+                    I    = I0 + ip
+                    dhdx = dh_nod(Iq,ip,1)
+                    dhdy = dh_nod(Iq,ip,2)
+                    dhdz = dh_nod(Iq,ip,3)
+                    du_dx = du_dx + dhdx*qprime_df(2,I,k)
+                    du_dy = du_dy + dhdy*qprime_df(2,I,k)
+                    dv_dx = dv_dx + dhdx*qprime_df(3,I,k)
+                    dv_dy = dv_dy + dhdy*qprime_df(3,I,k)
+                    if (has_w) then
+                        du_dz = du_dz + dhdz*qprime_df(2,I,k)
+                        dv_dz = dv_dz + dhdz*qprime_df(3,I,k)
+                        dw_dx = dw_dx + dhdx*qprime_df(4,I,k)
+                        dw_dy = dw_dy + dhdy*qprime_df(4,I,k)
+                        dw_dz = dw_dz + dhdz*qprime_df(4,I,k)
+                    end if
                 end do
 
-            elseif(er == -2) then
-                do n = 1, ngl
+                ! x and y gradients
+                bcl%dpp_graduvw(1,Iq,k) = dpp*du_dx
+                bcl%dpp_graduvw(2,Iq,k) = dpp*du_dy
+                bcl%dpp_graduvw(3,Iq,k) = dpp*dv_dx
+                bcl%dpp_graduvw(4,Iq,k) = dpp*dv_dy
 
-                    il=imapl(1,n,1,iface)
-                    jl=imapl(2,n,1,iface)
-                    kl=imapl(3,n,1,iface)
-                    I=intma(il,jl,kl,el)
+                bcl%dpp_uvp(1,Iq,k) = dpp*qprime_df(2,Iq,k)
+                bcl%dpp_uvp(2,Iq,k) = dpp*qprime_df(3,Iq,k)
 
-                    qb(1,I) = 0.0
-                    qb(2,I) = 0.0
+                btg(1:4) = btg(1:4) + bcl%dpp_graduvw(1:4,Iq,k)
+                pbps = pbps + dpp
 
-                enddo
+                ! Sphere: z gradients
+                if (has_w) then
+                    bcl%dpp_graduvw(5,Iq,k) = dpp*du_dz
+                    bcl%dpp_graduvw(6,Iq,k) = dpp*dv_dz
+                    bcl%dpp_graduvw(7,Iq,k) = dpp*dw_dx
+                    bcl%dpp_graduvw(8,Iq,k) = dpp*dw_dy
+                    bcl%dpp_graduvw(9,Iq,k) = dpp*dw_dz
+
+                    bcl%dpp_uvp(3,Iq,k) = dpp*qprime_df(4,Iq,k)
+
+                    btg(5:9) = btg(5:9) + bcl%dpp_graduvw(5:9,Iq,k)
+                end if
+            end do
+            btp%pbprime_visc(Iq) = pbps
+            if (has_w) then
+                btp%btp_dpp_graduvw(:,Iq) = btg(1:9)
+            else
+                btp%btp_dpp_graduvw(:,Iq) = btg(1:4)
             end if
         end do
-      
-    end subroutine btp_mom_boundary_df
- 
-    subroutine btp_bcl_coeffs_qdf(qprime_df_face, qprime_df)
+        !$acc end parallel loop
 
-        ! Compute baroclinic coefficients in the advective barotropic momentum fluxes 
-        ! and in the barotropic pressure forcing.
+        ! Layer coefficients at the quad points
+        !$acc parallel loop async(1) default(present) gang vector                  &
+        !$acc    private(pp_k, up_k, vp_k, wp_k, pprime_k, pprime_k1,              &
+        !$acc            H_b, H_bclq, flux, pbq, hi, I, dbot, wbl, ubl, vbl, wwbl,  &
+        !$acc            pk, uk, vk, wk, I0, ie, ir, iqx, iqy, n, m)               &
+        !$acc    firstprivate(npoin_q_l, nlayers_l, npts_l, has_w, bbl_l, pbl_l,   &
+        !$acc                 nglx_l, ngly_l, nqx_l, nqe_l)                        &
+        !$acc    present(b%psiqx, b%psiqy, qprime_df, alpha_mlswe, pbprime_df,     &
+        !$acc            btp%bcl_H, btp%bcl_flux, btp%bcl_btp_flux, btp%pbq)
+        do Iq = 1, npoin_q_l
+           H_b = 0.0
+           pbq = 0.0;  pprime_k = 0.0
 
-        use mod_grid, only: npoin_q, nface, npoin, face, intma
-        use mod_input, only: nlayers
-        use mod_basis, only: nqx, nqy, nqz, nq, ngl, npts, psiq
-        use mod_initial, only: alpha_mlswe, indexq, psih
-        use mod_Tensorproduct, only: compute_gradient_quad, interpolate_layer_from_quad_to_node_1d
-        use mod_variables, only: Q_uu_dp, Q_uv_dp, Q_vv_dp, H_bcl, H_bcl_edge, &
-                                    Q_uu_dp_edge, Q_uv_dp_edge, Q_vv_dp_edge, &
-                                    dpprime_visc,pbprime_visc,btp_dpp_graduv, btp_dpp_uvp, &
-                                    dpp_uvp, dpp_graduv, graduv_dpp_face, btp_graduv_dpp_face 
-        use mod_face, only: imapl_q, imapr_q, normal_vector_q, imapl, imapr, normal_vector
+           flux = 0.0
 
-        implicit none
+           ! Element and quad point of Iq; I0 + ip are the element's nodes
+           ie  = (Iq - 1)/nqe_l + 1
+           ir  = Iq - 1 - (ie - 1)*nqe_l
+           iqy = ir/nqx_l + 1
+           iqx = ir - (iqy - 1)*nqx_l + 1
+           I0  = (ie - 1)*npts_l
 
-        real, dimension(3,2,ngl,nface,nlayers),intent(in)  :: qprime_df_face
-        real, dimension(3,npoin,nlayers), intent(in) :: qprime_df
+           ! pbprime at the quad point
+           !$acc loop seq
+           do m = 1, ngly_l
+              !$acc loop seq
+              do n = 1, nglx_l
+                 I   = I0 + n + (m - 1)*nglx_l
+                 pbq = pbq + (b%psiqx(n, iqx) * b%psiqy(m, iqy)) * pbprime_df(I)
+              end do
+           end do
 
-        real, dimension(nlayers+1) :: pprime_l, pprime_r
-        real, dimension(nlayers+1) :: pprime
-        real, dimension(npoin,nlayers+1) :: pprime_df
-        real :: left_dp, right_dp
-        real, dimension(4, npoin) :: graduv
-        real :: qq(3), ql(3), qr(3)
+           ! Layer loop: H_b and the momentum flux
+           !$acc loop seq
+           do k = 1, nlayers_l
+              pp_k = 0.0;  up_k = 0.0;  vp_k = 0.0;  wp_k = 0.0
 
-        integer :: iface, il, jl, kl, ir, jr, kr, iel, ier, iquad, Iq, k, ivar, n, I, ip
-        real :: un(nlayers), nx, ny, hi
+              !$acc loop seq
+              do m = 1, ngly_l
+                 !$acc loop seq
+                 do n = 1, nglx_l
+                    I    = I0 + n + (m - 1)*nglx_l
+                    hi   = b%psiqx(n, iqx) * b%psiqy(m, iqy)
+                    pp_k = pp_k + hi * qprime_df(1, I, k)
+                    up_k = up_k + hi * qprime_df(2, I, k)
+                    vp_k = vp_k + hi * qprime_df(3, I, k)
+                    if (has_w) wp_k = wp_k + hi * qprime_df(4, I, k)
+                 end do
+              end do
 
-        ! Compute Q_uu_dp, Q_uv_dp, Q_vv_dp at quadrature points
-        Q_uu_dp = 0.0
-        Q_uv_dp = 0.0
-        Q_vv_dp = 0.0
-        H_bcl = 0.0
-        Q_uu_dp_edge = 0.0
-        Q_uv_dp_edge = 0.0
-        Q_vv_dp_edge = 0.0
-        H_bcl_edge = 0.0
+              ! Dry layer: floor thickness, zero velocity
+              if (pp_k < (gravity/alpha_mlswe(k)) * inp%dry_cutoff) then
+                 pp_k = (gravity/alpha_mlswe(k)) * inp%dry_cutoff
+                 up_k = 0.0;  vp_k = 0.0;  wp_k = 0.0
+              end if
 
-        btp_dpp_graduv = 0.0
-        pbprime_visc = 0.0
+              pprime_k1 = pprime_k + pp_k
+              H_bclq = 0.5 * alpha_mlswe(k) * (pprime_k1**2 - pprime_k**2)
+              H_b = H_b + H_bclq
 
-        ! Compute Q_up_up_quad and Q_up_vp_quad at quadrature points.
+              ! flux(i,j) = sum_k u_i,k (pp_k u_j,k); w row and column on the sphere only
+              flux(1,1) = flux(1,1) + up_k*(pp_k*up_k)
+              flux(2,1) = flux(2,1) + vp_k*(pp_k*up_k)
+              flux(1,2) = flux(1,2) + up_k*(pp_k*vp_k)
+              flux(2,2) = flux(2,2) + vp_k*(pp_k*vp_k)
+              if (has_w) then
+                 flux(3,1) = flux(3,1) + wp_k*(pp_k*up_k)
+                 flux(3,2) = flux(3,2) + wp_k*(pp_k*vp_k)
+                 flux(1,3) = flux(1,3) + up_k*(pp_k*wp_k)
+                 flux(2,3) = flux(2,3) + vp_k*(pp_k*wp_k)
+                 flux(3,3) = flux(3,3) + wp_k*(pp_k*wp_k)
+              end if
 
-        do Iq = 1,npoin_q
-            pprime(1) = 0.0
-            do k = 1, nlayers
-                qq = 0.0
-                do ip = 1,npts
-                    I = indexq(ip,Iq)
-                    hi = psih(ip,Iq)
-                    qq(:) = qq(:) + hi*qprime_df(:,I,k)
-                enddo
-                Q_uu_dp(Iq) = Q_uu_dp(Iq) + qq(2)*(qq(2)*qq(1))
-                Q_uv_dp(Iq) = Q_uv_dp(Iq) + qq(3)*(qq(2)*qq(1))
-                Q_vv_dp(Iq) = Q_vv_dp(Iq) + qq(3)*(qq(3)*qq(1))
+              pprime_k = pprime_k1
+           end do
+           ! pp_k, up_k, vp_k, wp_k: bottom layer
 
-                ! Pressure term in barotropic momentum equation
+           ! Bottom layer thinner than the bottom boundary layer (a film on a shelf, held at
+           ! rest): drag over the bottom boundary layer, the layers that feel the stress.
+           ! Velocity = its thickness-weighted average, thickness (botfr 1) = its thickness.
+           if (bbl_l .and. pp_k < pbl_l) then
+              dbot = 0.0;  ubl = 0.0;  vbl = 0.0;  wwbl = 0.0
+              !$acc loop seq
+              do k = nlayers_l, 1, -1
+                 pk = 0.0;  uk = 0.0;  vk = 0.0;  wk = 0.0
+                 !$acc loop seq
+                 do m = 1, ngly_l
+                    !$acc loop seq
+                    do n = 1, nglx_l
+                       I  = I0 + n + (m - 1)*nglx_l
+                       hi = b%psiqx(n, iqx) * b%psiqy(m, iqy)
+                       pk = pk + hi * qprime_df(1, I, k)
+                       uk = uk + hi * qprime_df(2, I, k)
+                       vk = vk + hi * qprime_df(3, I, k)
+                       if (has_w) wk = wk + hi * qprime_df(4, I, k)
+                    end do
+                 end do
+                 if (pk < (gravity/alpha_mlswe(k)) * inp%dry_cutoff) then
+                    pk = (gravity/alpha_mlswe(k)) * inp%dry_cutoff
+                    uk = 0.0;  vk = 0.0;  wk = 0.0
+                 end if
+                 wbl  = min(pbl_l, dbot + pk) - dbot
+                 dbot = dbot + wbl
+                 ubl  = ubl  + wbl * uk
+                 vbl  = vbl  + wbl * vk
+                 wwbl = wwbl + wbl * wk
+              end do
+              pp_k = dbot
+              up_k = ubl / dbot;  vp_k = vbl / dbot;  wp_k = wwbl / dbot
+           end if
 
-                pprime(k+1) = pprime(k) + qq(1)
-                H_bcl(Iq) = H_bcl(Iq) + 0.5*alpha_mlswe(k)*(pprime(k+1)**2 - pprime(k)**2)
-            end do
-        enddo
-
-        pprime_df(:,1) = 0.0
-
-        do k = 1,nlayers
-
-            ! For viscosity terms
-
-            call compute_gradient_uv(graduv, qprime_df(2:3,:,k))
-
-            dpp_graduv(1,:,k) = dpprime_visc(:,k)*graduv(1,:)
-            dpp_graduv(2,:,k) = dpprime_visc(:,k)*graduv(2,:)
-            dpp_graduv(3,:,k) = dpprime_visc(:,k)*graduv(3,:)
-            dpp_graduv(4,:,k) = dpprime_visc(:,k)*graduv(4,:)
-
-            dpp_uvp(1,:,k) =  dpprime_visc(:,k)*qprime_df(2,:,k)
-            dpp_uvp(2,:,k) =  dpprime_visc(:,k)*qprime_df(3,:,k)
-
-            btp_dpp_graduv(:,:) = btp_dpp_graduv(:,:) + dpp_graduv(:,:,k)
-            pbprime_visc(:) =  pbprime_visc(:) + dpprime_visc(:,k)
-
+           btp%bcl_H(Iq) = H_b
+           btp%pbq(Iq)   = pbq
+           if (has_w) then
+              btp%bcl_flux(:,:,Iq)    = flux(1:3,1:3)
+              btp%bcl_btp_flux(1,Iq)  = pp_k
+              btp%bcl_btp_flux(2,Iq)  = up_k
+              btp%bcl_btp_flux(3,Iq)  = vp_k
+              btp%bcl_btp_flux(4,Iq)  = wp_k
+           else
+              btp%bcl_flux(:,:,Iq)    = flux(1:2,1:2)
+              btp%bcl_btp_flux(1,Iq)  = pp_k
+              btp%bcl_btp_flux(2,Iq)  = up_k
+              btp%bcl_btp_flux(3,Iq)  = vp_k
+           end if
         end do
+        !$acc end parallel loop
 
-        do iface = 1, nface
-
-            iel=face(7,iface)
-            ier=face(8,iface)
-
-            do iquad = 1,nq
-
-                pprime_l(1) = 0.0
-                pprime_r(1) = 0.0
-                do k = 1, nlayers
-                    ql = 0.0; qr = 0.0;
-                    do n = 1, ngl
-                        hi = psiq(n,iquad)
-                        ql(:) = ql(:) + hi*qprime_df_face(:,1,n,iface,k)
-                        qr(:) = qr(:) + hi*qprime_df_face(:,2,n,iface,k)
-                    enddo
-
-                    Q_uu_dp_edge(iquad,iface) = Q_uu_dp_edge(iquad,iface) &
-                                                + 0.5*((ql(2)*ql(2)*ql(1)) + (qr(2)*qr(2)*qr(1)))
-                    Q_uv_dp_edge(iquad,iface) = Q_uv_dp_edge(iquad,iface) &
-                                                + 0.5*((ql(3)*ql(2)*ql(1)) + (qr(3)*qr(2)*qr(1)))
-                    Q_vv_dp_edge(iquad,iface) = Q_vv_dp_edge(iquad,iface) &
-                                                + 0.5*((ql(3)*ql(3)*ql(1)) + (qr(3)*qr(3)*qr(1)))
-
-                    pprime_l(k+1) = pprime_l(k) + ql(1)
-                    left_dp = 0.5*alpha_mlswe(k) *(pprime_l(k+1)**2 - pprime_l(k)**2)
-                    pprime_r(k+1) = pprime_r(k) + qr(1)
-                    right_dp = 0.5*alpha_mlswe(k) *(pprime_r(k+1)**2 - pprime_r(k)**2)
-
-                    H_bcl_edge(iquad,iface) = H_bcl_edge(iquad,iface) + 0.5*(left_dp + right_dp)
-                enddo
-            end do
-
-            do iquad = 1,ngl
-                !Get Pointers
-                il=imapl(1,iquad,1,iface)
-                jl=imapl(2,iquad,1,iface)
-                kl=imapl(3,iquad,1,iface)
-                Iq = intma(il,jl,kl,iel)
-
-                !Variables
-                graduv_dpp_face(1,1,iquad,iface,:) = dpp_graduv(1,Iq,:)
-                graduv_dpp_face(2,1,iquad,iface,:) = dpp_graduv(2,Iq,:)
-                graduv_dpp_face(3,1,iquad,iface,:) = dpp_graduv(3,Iq,:)
-                graduv_dpp_face(4,1,iquad,iface,:) = dpp_graduv(4,Iq,:)
-                graduv_dpp_face(5,1,iquad,iface,:) = dpprime_visc(Iq,:)
-
-                if (ier > 0 ) then
-
-                    !Get Pointers
-                    ir=imapr(1,iquad,1,iface)
-                    jr=imapr(2,iquad,1,iface)
-                    kr=imapr(3,iquad,1,iface)
-                    Iq=intma(ir,jr,kr,ier)
-
-                    !Variables
-                    graduv_dpp_face(1,2,iquad,iface,:) = dpp_graduv(1,Iq,:)
-                    graduv_dpp_face(2,2,iquad,iface,:) = dpp_graduv(2,Iq,:)
-                    graduv_dpp_face(3,2,iquad,iface,:) = dpp_graduv(3,Iq,:)
-                    graduv_dpp_face(4,2,iquad,iface,:) = dpp_graduv(4,Iq,:)
-                    graduv_dpp_face(5,2,iquad,iface,:) = dpprime_visc(Iq,:)
-
-                else
-                    !default values
-                    graduv_dpp_face(1,2,iquad,iface,:) = graduv_dpp_face(1,1,iquad,iface,:)
-                    graduv_dpp_face(2,2,iquad,iface,:) = graduv_dpp_face(2,1,iquad,iface,:)
-                    graduv_dpp_face(3,2,iquad,iface,:) = graduv_dpp_face(3,1,iquad,iface,:)
-                    graduv_dpp_face(4,2,iquad,iface,:) = graduv_dpp_face(4,1,iquad,iface,:)
-                    graduv_dpp_face(5,2,iquad,iface,:) = graduv_dpp_face(5,1,iquad,iface,:)
-
-                    if(ier == -4) then
-                        nx = normal_vector(1,iquad,1,iface)
-                        ny = normal_vector(2,iquad,1,iface)
-
-                        un = dpp_graduv(1,Iq,:)*nx + dpp_graduv(2,Iq,:)*ny
-                        graduv_dpp_face(1,2,iquad,iface,:) = dpp_graduv(1,Iq,:) - 2.0*un*nx
-                        graduv_dpp_face(2,2,iquad,iface,:) = dpp_graduv(2,Iq,:) - 2.0*un*ny
-
-                        un = dpp_graduv(3,Iq,:)*nx + dpp_graduv(4,Iq,:)*ny
-                        graduv_dpp_face(3,2,iquad,iface,:) = dpp_graduv(3,Iq,:) - 2.0*un*nx
-                        graduv_dpp_face(4,2,iquad,iface,:) = dpp_graduv(4,Iq,:) - 2.0*un*ny
-
-                    end if
-                end if
-            end do
-        end do
-
-        call bcl_create_communicator(graduv_dpp_face,5,nlayers,ngl)
-
-        btp_graduv_dpp_face = 0.0
-
-        do iface=1,nface
-            do iquad = 1,ngl
-                do k = 1,nlayers
-
-                    btp_graduv_dpp_face(:,1,iquad,iface) = btp_graduv_dpp_face(:,1,iquad,iface) &
-                                                            + graduv_dpp_face(:,1,iquad,iface,k)
-                    btp_graduv_dpp_face(:,2,iquad,iface) = btp_graduv_dpp_face(:,2,iquad,iface) &
-                                                            + graduv_dpp_face(:,2,iquad,iface,k)
-                end do
-            end do
-        end do
+       !$acc wait(1)   ! queue 1 work of this routine done before returning
 
     end subroutine btp_bcl_coeffs_qdf
 
-    subroutine compute_gradient_uv(grad_uv,uv)
-
-        use mod_basis, only:  npts
-        use mod_grid, only:  npoin
-        use mod_initial, only: dpsidx_df,dpsidy_df, index_df
+    !> Free the mesh-sized node-gradient weights and the wall flag (before a mesh adapt);
+    !> the next call sets them again
+    subroutine btp_terms_free()
 
         implicit none
 
-        real, dimension(2,npoin), intent(in) :: uv
-        real, dimension(4,npoin), intent(out) :: grad_uv
-        integer :: Iq, I, ip
-        real :: dhdx, dhdy
-        
-        grad_uv = 0.0
-        
-        !Construct Volume Integral Contributions
-        do Iq = 1, npoin
+        if (allocated(dh_nod)) then
+            !$acc exit data delete(dh_nod)
+            deallocate(dh_nod)
+        end if
 
-            do ip = 1,npts
+        wall_set = .false.
 
-                I = index_df(ip,Iq)
-                dhdx = dpsidx_df(ip,Iq)
-                dhdy = dpsidy_df(ip,Iq)
+    end subroutine btp_terms_free
 
-                grad_uv(1,Iq) = grad_uv(1,Iq) + dhdx*uv(1,I)
-                grad_uv(2,Iq) = grad_uv(2,Iq) + dhdy*uv(1,I)
-                grad_uv(3,Iq) = grad_uv(3,Iq) + dhdx*uv(2,I)
-                grad_uv(4,Iq) = grad_uv(4,Iq) + dhdy*uv(2,I)
-
-            end do
-        end do
-
-    end subroutine compute_gradient_uv
-
-    subroutine compute_gradient_uv_q(grad_uv,uv)
-
-        use mod_basis, only: npts
-        use mod_grid, only:  npoin_q, npoin
-        use mod_initial, only: dpsidx,dpsidy, indexq
-
-        implicit none
-
-        real, dimension(2,npoin), intent(in) :: uv
-        real, dimension(2,2,npoin_q), intent(out) :: grad_uv
-        integer :: Iq, I, ip
-        real :: dhdx, dhdy
-
-        grad_uv = 0.0
-
-        !Construct Volume Integral Contributions
-        do Iq = 1, npoin_q
-
-            do ip = 1,npts
-
-                I = indexq(ip,Iq)
-                dhdx = dpsidx(ip,Iq)
-                dhdy = dpsidy(ip,Iq)
-
-                grad_uv(1,1,Iq) = grad_uv(1,1,Iq) + dhdx*uv(1,I)
-                grad_uv(1,2,Iq) = grad_uv(1,2,Iq) + dhdy*uv(1,I)
-                grad_uv(2,1,Iq) = grad_uv(2,1,Iq) + dhdx*uv(2,I)
-                grad_uv(2,2,Iq) = grad_uv(2,2,Iq) + dhdy*uv(2,I)
-
-            end do
-        end do
-
-    end subroutine compute_gradient_uv_q
-
-end module mod_barotropic_terms         
+end module mod_barotropic_terms

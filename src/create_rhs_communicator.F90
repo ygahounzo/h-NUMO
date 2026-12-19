@@ -5,687 +5,432 @@
 !>           Naval Postgraduate School
 !>           Monterey, CA 93943-5216
 !>@update September 9, 2016 by F.X. Giraldo to always use optimal communication.
-!>In this case here we use non-blocking sends-receives for DG Overlapping 
+!>In this case here we use non-blocking sends-receives for DG Overlapping
 !>computation and communication
 !>@modified by   Yao Gahounzo
 !>     Computing PhD
 !>     Boise State University
 !----------------------------------------------------------------------!
 
-subroutine create_rhs_precommunicator_quad(q_face,nvarb)
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, nface
-
-    use mod_initial, only: nvar
-
-    use mod_ref, only: recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    use mod_basis, only: nq
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(nvarb,2,nq,nface), intent(in)  :: q_face
-    integer, intent(in) :: nvarb
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_quad(send_data_dg_quad,q_face,nvarb)
-
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_quad(send_data_dg_quad,recv_data_dg_quad,nvarb,nreq,ireq,status)
-
-end subroutine create_rhs_precommunicator_quad
-
-subroutine create_rhs_postcommunicator_quad(q_face,nvarb)
-
-    use mod_basis, only: nq
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(nvarb,2,nq,nface), intent(inout) :: q_face
-    integer, intent(in) :: nvarb
-
-    integer :: multirate
-
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-
-    ! DG - Discontinuous communicator
-
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
-
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_quad(q_send_quad,q_recv_quad,send_data_dg_quad, &
-            recv_data_dg_quad,nvarb)
-
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_quad(q_face,q_send_quad,q_recv_quad,nvarb,0)
-
-end subroutine create_rhs_postcommunicator_quad
-
-subroutine create_communicator_quad(q_face,nvarb)
-
-    use mod_basis, only: nq
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(nvarb,2,nq,nface), intent(inout) :: q_face
-    integer, intent(in) :: nvarb
-
-    integer :: multirate
-
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-    real :: recv_data_dg_quad1(nvarb*nq*nboun)
-    real :: send_data_dg_quad1(nvarb*nq*nboun)
-    real :: q_recv_quad1(nvarb,nq,nboun), q_send_quad1(nvarb,nq,nboun)
-
-    recv_data_dg_quad1 = 0.0
-    send_data_dg_quad1 = 0.0
-    q_recv_quad1 = 0.0
-    q_send_quad1 = 0.0
-
-    ! DG - Discontinuous communicator
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_quad(send_data_dg_quad1,q_face,nvarb)
-
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_quad(send_data_dg_quad1,recv_data_dg_quad1,nvarb,nreq,ireq,status)
-
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
-
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_quad(q_send_quad1,q_recv_quad1,send_data_dg_quad1,recv_data_dg_quad1,nvarb)
-
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_quad(q_face,q_send_quad1,q_recv_quad1,nvarb,0)
-
-end subroutine create_communicator_quad
-
-subroutine create_communicator_df_1var(q0_df_face)
-
-    use mod_basis, only: ngl
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(2,ngl,nface), intent(inout) :: q0_df_face
-
-    integer :: multirate
-    real, dimension(1,2,ngl,nface) :: q_df_face
-
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-    integer, parameter :: nvarb = 1
-    real :: recv_data_dg_df1(nvarb*ngl*nboun)
-    real :: send_data_dg_df1(nvarb*ngl*nboun)
-    real :: q_recv_df1(nvarb,ngl,nboun), q_send_df1(nvarb,ngl,nboun)
-
-    recv_data_dg_df1 = 0.0
-    send_data_dg_df1 = 0.0
-    q_recv_df1 = 0.0
-    q_send_df1 = 0.0
-
-    q_df_face(1,:,:,:) = q0_df_face(:,:,:)
-
-    ! DG - Discontinuous communicator
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_df(send_data_dg_df1,q_df_face,nvarb)
-
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_df(send_data_dg_df1,recv_data_dg_df1,nvarb,nreq,ireq,status)
-
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
-
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_df(q_send_df1,q_recv_df1,send_data_dg_df1,recv_data_dg_df1,nvarb)
-
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_df(q_df_face,q_send_df1,q_recv_df1,nvarb,0)
-
-end subroutine create_communicator_df_1var
-
-subroutine btp_create_precommunicator(q_df_face,nvarb)
-
-    use mod_basis, only: ngl
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send, q_recv, recv_data_dg, send_data_dg
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(nvarb,2,ngl,nface), intent(inout) :: q_df_face
-    integer, intent(in) :: nvarb
-
-    integer :: multirate
-
-    ! DG - Discontinuous communicator
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_df(send_data_dg,q_df_face,nvarb)
-
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_df(send_data_dg,recv_data_dg,nvarb,nreq,ireq,status)
+subroutine btp_create_precommunicator(G, inp, b, mf, init, par, ref, mpic, q, qprime_df, nvarb)
+
+   use mod_grid,             only: grid
+   use mod_input,            only: input
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_initial,          only: initial
+   use mod_parallel,         only: parallel_CS
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
+
+   implicit none
+
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(initial),          intent(in)    :: init
+   type(parallel_CS),      intent(in)    :: par
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
+
+   !Global Arrays
+   integer, intent(in) :: nvarb
+   real, dimension(nvarb, G%npoin),            intent(inout) :: q
+   real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(in) :: qprime_df
+
+   ! DG - Discontinuous communicator
+
+   call pack_and_send_df_btp(G, inp, b, mf, init, par, ref, ref%send_data_dg, ref%recv_data_dg, q, qprime_df, nvarb, mpic%nreq, mpic%ireq, mpic%status)
 
 end subroutine btp_create_precommunicator
 
-subroutine btp_create_postcommunicator(q_df_face,nvarb)
+subroutine btp_lap_create_precommunicator(G, b, mf, init, par, btp, ref, mpic, q, nvarb)
 
-    use mod_basis, only: ngl
+   use mod_grid,             only: grid
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_initial,          only: initial
+   use mod_parallel,         only: parallel_CS
+   use mod_variables,        only: btp_CS
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
 
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
+   implicit none
 
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
+   type(grid),             intent(in)    :: G
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(initial),          intent(in)    :: init
+   type(parallel_CS),      intent(in)    :: par
+   type(btp_CS),           intent(in)    :: btp
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
 
-    use mod_initial, only: nvar
+   !Global Arrays
+   integer, intent(in) :: nvarb
+   real, dimension(nvarb, G%npoin), intent(inout) :: q
 
-    use mod_metrics, only: massinv
+   ! nvarb = inp%ngraduvw_var (4 cartesian, 9 sphere_hex).
+   ! Packs the A_H-scaled fields (see btp_create_laplacian) so the DG-correct
+   ! {A_H*Δp} face averaging is consistent across MPI boundaries too.
+   call pack_and_send_df_btp_lap(G, b, mf, init, par, ref,                 &
+      q, btp%btp_dpp_graduvw_scaled, btp%pbprime_visc_scaled, &
+      nvarb, mpic%nreq, mpic%ireq, mpic%status)
 
-    use mod_p4est, only: plist
+end subroutine btp_lap_create_precommunicator
 
-    use mod_ref, only: q_send, q_recv, recv_data_dg, send_data_dg
+subroutine bcl_create_precommunicator(G, inp, b, mf, par, ref, mpic, qprime_df)
 
-    implicit none
+   use mod_grid,             only: grid
+   use mod_input,            only: input
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_parallel,         only: parallel_CS
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
 
-    !Global Arrays
-    real, dimension(nvarb,2,ngl,nface), intent(inout) :: q_df_face
-    integer, intent(in) :: nvarb
+   implicit none
 
-    integer :: multirate
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(parallel_CS),      intent(in)    :: par
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
 
-    ! DG - Discontinuous communicator
+   !Global Arrays
+   real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(in) :: qprime_df
 
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
+   ! DG - Discontinuous communicator
 
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_df(q_send,q_recv,send_data_dg,recv_data_dg,nvarb)
+   call pack_and_send_df_bcl(G, inp, b, mf, par, ref, ref%send_data_bcl, ref%recv_data_bcl, qprime_df, mpic%nreq, mpic%ireq, mpic%status)
 
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_df(q_df_face,q_send,q_recv,nvarb,0)
+end subroutine bcl_create_precommunicator
+
+subroutine bcl_lap_create_precommunicator(G, inp, b, mf, par, ref, mpic, dpp_graduv, dpprime_visc)
+
+   use mod_grid,             only: grid
+   use mod_input,            only: input
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_parallel,         only: parallel_CS
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
+
+   implicit none
+
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(parallel_CS),      intent(in)    :: par
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
+
+   !Global Arrays
+   real, dimension(inp%ngraduvw_var, G%npoin, inp%nlayers), intent(in) :: dpp_graduv
+   real, dimension(G%npoin, inp%nlayers),                   intent(in) :: dpprime_visc
+
+   ! GPU pack + GPU-direct MPI non-blocking send/receive.
+   call pack_and_send_df_bcl_lap(G, inp, b, mf, par, ref, ref%send_data_lap_bcl, ref%recv_data_lap_bcl, &
+      dpp_graduv, dpprime_visc, mpic%nreq, mpic%ireq, mpic%status)
+
+end subroutine bcl_lap_create_precommunicator
+
+subroutine btp_create_postcommunicator(G, inp, b, mf, par, btp, init, ref, mpic, rhs, nvarb)
+
+   use mod_grid,             only: grid
+   use mod_input,            only: input
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_parallel,         only: parallel_CS
+   use mod_variables,        only: btp_CS
+   use mod_initial,          only: initial
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
+
+   implicit none
+
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(parallel_CS),      intent(in)    :: par
+   type(btp_CS),           intent(inout) :: btp
+   type(initial),          intent(in)    :: init
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
+
+   !Global Arrays
+   integer, intent(in) :: nvarb
+   real, dimension(inp%nvar_btp-1, G%npoin), intent(inout) :: rhs
+
+   ! DG - Discontinuous communicator
+
+   !To build inter-processor fluxes, All Procs Must Wait
+   call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
+   call unpack_data_dg_general_df(G, b, par, ref%q_send, ref%q_recv, ref%send_data_dg, ref%recv_data_dg, ref%nbtp_var, ref%nboun_valid)
+   call create_nbhs_face_df(G, inp, b, mf, par, btp, init, ref, rhs)
 
 end subroutine btp_create_postcommunicator
 
+subroutine create_rhs_lap_postcommunicator_df(G, inp, b, mf, par, btp, ref, mpic, tsp, rhs, nvarb)
 
-subroutine create_rhs_lap_precommunicator_df(q_df_face,nvarb)
+   use mod_grid,             only: grid
+   use mod_input,            only: input
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_parallel,         only: parallel_CS
+   use mod_variables,        only: btp_CS
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
+   use mod_tensor,           only: tensor_CS
 
-    use mod_basis, only: ngl
+   implicit none
 
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(parallel_CS),      intent(in)    :: par
+   type(btp_CS),           intent(inout) :: btp
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
+   type(tensor_CS),        intent(in)    :: tsp
 
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
+   !Global Arrays
+   integer, intent(in) :: nvarb
+   real, dimension(nvarb, G%npoin), intent(inout) :: rhs
 
-    use mod_initial, only: nvar
+   ! DG - Discontinuous communicator
 
-    use mod_ref, only: lap_recv_data_dg_df1, lap_send_data_dg_df1, &
-                        lap_q_recv_df1, lap_q_send_df1, nmessage
+   !To build inter-processor fluxes, All Procs Must Wait
+   call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
 
-    implicit none
+   !Map Recv buffer to the boundary of the Receiver (unpack data)
+   call unpack_data_dg_general_lap(G, b, par, ref, ref%q_send_lap, ref%q_recv_lap, ref%send_data_dg_lap, &
+      ref%recv_data_dg_lap, nvarb)
 
-    !Global Arrays
-    real, dimension(nvarb,2,ngl,nface), intent(in) :: q_df_face
-    integer, intent(in) :: nvarb
-
-    integer :: multirate
-
-    ! DG - Discontinuous communicator
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_df(lap_send_data_dg_df1,q_df_face,nvarb)
-
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_df(lap_send_data_dg_df1,lap_recv_data_dg_df1,nvarb,nreq,ireq,status)
-
-end subroutine create_rhs_lap_precommunicator_df
-
-subroutine create_rhs_lap_postcommunicator_df(q_df_face,nvarb)
-
-    use mod_basis, only: ngl
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  nface,nboun
-
-    use mod_ref, only: lap_recv_data_dg_df1, lap_send_data_dg_df1, &
-                        lap_q_recv_df1, lap_q_send_df1, nmessage
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(nvarb,2,ngl,nface), intent(inout) :: q_df_face
-    integer, intent(in) :: nvarb
-
-    integer :: multirate
-
-    ! DG - Discontinuous communicator
-
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
-
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_df(lap_q_send_df1,lap_q_recv_df1,lap_send_data_dg_df1, &
-            lap_recv_data_dg_df1,nvarb)
-
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_df(q_df_face,lap_q_send_df1,lap_q_recv_df1,nvarb,0)
+   !Build Inviscid Fluxes On Element Boundary
+   call create_nbhs_face_df_lap(G, inp, b, mf, par, btp, rhs, ref, tsp, nvarb)
 
 end subroutine create_rhs_lap_postcommunicator_df
 
-subroutine create_communicator_quad_all(q_face,grad_uvdp_face,nvarb)
+subroutine bcl_create_postcommunicator(G, inp, b, mf, par, btp, init, ref, mpic, rhs)
 
-    use mod_basis, only: nq
+   use mod_grid,             only: grid
+   use mod_input,            only: input
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_parallel,         only: parallel_CS
+   use mod_variables,        only: btp_CS
+   use mod_initial,          only: initial
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
 
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
+   implicit none
 
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(parallel_CS),      intent(in)    :: par
+   type(btp_CS),           intent(inout) :: btp
+   type(initial),          intent(in)    :: init
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
 
-    use mod_initial, only: nvar
+   !Global Arrays
+   real, dimension(3, G%npoin, inp%nlayers), intent(inout) :: rhs
 
-    use mod_metrics, only: massinv
+   ! DG - Discontinuous communicator
 
-    use mod_p4est, only: plist
+   !To build inter-processor fluxes, All Procs Must Wait
+   call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
 
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
+   !Map Recv buffer to the boundary of the Receiver (unpack data)
+   call unpack_data_dg_general_bcl(G, b, inp, par, ref%q_send_bcl, ref%q_recv_bcl, ref%send_data_bcl, ref%recv_data_bcl, ref%nboun_valid)
 
-    implicit none
+   !Build Inviscid Fluxes On Element Boundary
+   call create_nbhs_face_bcl(G, inp, b, mf, par, btp, init, ref, rhs, ref%q_send_bcl, ref%q_recv_bcl)
 
-    !Global Arrays
-    real, dimension(nvarb,2,nq,nface), intent(inout) :: q_face
-    real, dimension(nvarb,2,nq,nface), intent(inout) :: grad_uvdp_face
-    integer, intent(in) :: nvarb
+end subroutine bcl_create_postcommunicator
 
+! sphere_hex counterpart of bcl_create_postcommunicator; reuses the same
+! (already inp%nvar_bcl-sized) MPI buffers, only the rhs width and the
+! underlying face-flux kernel differ (create_nbhs_face_bcl_sphere adds w).
+subroutine bcl_create_postcommunicator_sphere(G, inp, b, mf, par, btp, init, ref, mpic, rhs)
 
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-    real :: recv_data_dg_quad1(2*nvarb*nq*nboun)
-    real :: send_data_dg_quad1(2*nvarb*nq*nboun)
-    real :: q_recv_quad1(2*nvarb,nq,nboun), q_send_quad1(2*nvarb,nq,nboun)
+   use mod_grid,             only: grid
+   use mod_input,            only: input
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_parallel,         only: parallel_CS
+   use mod_variables,        only: btp_CS
+   use mod_initial,          only: initial
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
 
-    recv_data_dg_quad1 = 0.0
-    send_data_dg_quad1 = 0.0
-    q_recv_quad1 = 0.0
-    q_send_quad1 = 0.0
+   implicit none
 
-    ! DG - Discontinuous communicator
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(parallel_CS),      intent(in)    :: par
+   type(btp_CS),           intent(inout) :: btp
+   type(initial),          intent(in)    :: init
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
 
-    !Load all the boundary data into a vector
-    call pack_data_dg_quad_all(send_data_dg_quad1,q_face,grad_uvdp_face,nvarb)
+   !Global Arrays
+   real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(inout) :: rhs
 
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_quad(send_data_dg_quad1,recv_data_dg_quad1,2*nvarb,nreq,ireq,status)
+   call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
 
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
+   call unpack_data_dg_general_bcl(G, b, inp, par, ref%q_send_bcl, ref%q_recv_bcl, ref%send_data_bcl, ref%recv_data_bcl, ref%nboun_valid)
 
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_quad(q_send_quad1,q_recv_quad1,send_data_dg_quad1, &
-        recv_data_dg_quad1,2*nvarb)
+   call create_nbhs_face_bcl_sphere(G, inp, b, mf, par, btp, init, ref, rhs, ref%q_send_bcl, ref%q_recv_bcl)
 
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_quad_all(q_face,grad_uvdp_face,q_send_quad1,q_recv_quad1,nvarb,0)
+end subroutine bcl_create_postcommunicator_sphere
 
-end subroutine create_communicator_quad_all
+subroutine bcl_create_postcommunicator_continuity(G, inp, b, mf, par, btp, init, ref, mpic, rhs)
 
-subroutine bcl_create_communicator(q_face,nvarb,nlayers,nq)
+   use mod_grid,             only: grid
+   use mod_input,            only: input, is_sphere_geometry
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_parallel,         only: parallel_CS
+   use mod_variables,        only: btp_CS
+   use mod_initial,          only: initial
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
 
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
+   implicit none
 
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(parallel_CS),      intent(in)    :: par
+   type(btp_CS),           intent(inout) :: btp
+   type(initial),          intent(in)    :: init
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
 
-    use mod_initial, only: nvar
+   !Global Arrays
+   real, dimension(G%npoin, inp%nlayers), intent(inout) :: rhs
 
-    use mod_metrics, only: massinv
+   ! DG - Discontinuous communicator
 
-    use mod_p4est, only: plist
+   !To build inter-processor fluxes, All Procs Must Wait
+   call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
 
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
+   !Map Recv buffer to the boundary of the Receiver (unpack data)
+   call unpack_data_dg_general_bcl(G, b, inp, par, ref%q_send_bcl, ref%q_recv_bcl, ref%send_data_bcl, ref%recv_data_bcl, ref%nboun_valid)
 
-    !use mod_input, only: nlayers
+   !Build Inviscid Fluxes On Element Boundary
+   if (is_sphere_geometry(inp%geometry_type)) then
+      call create_nbhs_face_bcl_continuity_sphere(G, inp, b, mf, par, ref, btp, init, rhs, ref%q_send_bcl, ref%q_recv_bcl, 0)
+   else
+      call create_nbhs_face_bcl_continuity(G, inp, b, mf, par, ref, btp, init, rhs, ref%q_send_bcl, ref%q_recv_bcl, 0)
+   end if
 
-    implicit none
+end subroutine bcl_create_postcommunicator_continuity
 
-    !Global Arrays
-    real, dimension(nvarb,2,nq,nface,nlayers), intent(inout) :: q_face
-    integer, intent(in) :: nvarb, nlayers,nq
+subroutine bcl_create_rhs_lap_postcommunicator_df(G, inp, b, mf, par, btp, ref, mpic, tsp, rhs)
 
-    integer :: multirate
+   use mod_grid,             only: grid
+   use mod_input,            only: input
+   use mod_basis,            only: basis
+   use mod_face,             only: face_CS
+   use mod_parallel,         only: parallel_CS
+   use mod_variables,        only: btp_CS
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
+   use mod_tensor,           only: tensor_CS
 
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-    real :: recv_data_dg_quad1(nvarb*nq*nboun*nlayers)
-    real :: send_data_dg_quad1(nvarb*nq*nboun*nlayers)
-    real :: q_recv_quad1(nvarb,nq,nboun,nlayers), q_send_quad1(nvarb,nq,nboun,nlayers)
+   implicit none
 
-    recv_data_dg_quad1 = 0.0
-    send_data_dg_quad1 = 0.0
-    q_recv_quad1 = 0.0
-    q_send_quad1 = 0.0
+   type(grid),             intent(in)    :: G
+   type(input),            intent(in)    :: inp
+   type(basis),            intent(in)    :: b
+   type(face_CS),          intent(in)    :: mf
+   type(parallel_CS),      intent(in)    :: par
+   type(btp_CS),           intent(inout) :: btp
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
+   type(tensor_CS),        intent(in)    :: tsp
 
-    ! DG - Discontinuous communicator
+   !Global Arrays
+   real, dimension(inp%nvar_bcl-1, G%npoin, inp%nlayers), intent(inout) :: rhs
 
-    !Load all the boundary data into a vector
-    call pack_data_dg_quad_layer(send_data_dg_quad1,q_face,nvarb,nlayers,nq)
+   ! DG - Discontinuous communicator
 
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_quad_layer(send_data_dg_quad1,recv_data_dg_quad1,nvarb, &
-        nlayers,nq,nreq,ireq,status)
+   !To build inter-processor fluxes, All Procs Must Wait
+   call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
 
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
+   ! GPU unpack from flat MPI buffer into q_send/q_recv.
+   call unpack_data_dg_general_lap_bcl(G, b, par, ref, ref%q_send_lap_bcl, ref%q_recv_lap_bcl, ref%send_data_lap_bcl, &
+      ref%recv_data_lap_bcl, inp%nlayers, ref%nboun_valid)
 
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_quad_layer(q_send_quad1,q_recv_quad1,send_data_dg_quad1, &
-        recv_data_dg_quad1,nvarb,nlayers,nq)
+   ! GPU face-gang scatter into rhs on device.
+   call create_nbhs_face_df_lap_bcl(G, inp, b, mf, par, btp, ref, tsp, rhs, ref%q_send_lap_bcl, ref%q_recv_lap_bcl, &
+      inp%nlayers, 0, inp%nvar_bcl-1)
 
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_quad_layer(q_face,q_send_quad1,q_recv_quad1,nvarb,nlayers,nq)
+end subroutine bcl_create_rhs_lap_postcommunicator_df
+
+subroutine bcl_create_communicator(G, b, par, ref, mpic, q_face, nvarb, nlayers, nq)
+
+   use mod_grid,             only: grid
+   use mod_basis,            only: basis
+   use mod_parallel,         only: parallel_CS
+   use mod_ref,              only: mref
+   use mod_mpi_communicator, only: mpi_communicator
+
+   implicit none
+
+   type(grid),             intent(in)    :: G
+   type(basis),            intent(in)    :: b
+   type(parallel_CS),      intent(in)    :: par
+   type(mref),             intent(inout) :: ref
+   type(mpi_communicator), intent(inout) :: mpic
+
+   !Global Arrays
+   integer, intent(in) :: nvarb, nlayers, nq
+   real, dimension(nvarb, 2, nq, G%nface, nlayers), intent(inout) :: q_face
+
+   !MPI Variables
+   integer :: i, j, k, iv, e, ip
+   real :: recv_data_dg_quad1(nvarb*nq*G%nboun*nlayers)
+   real :: send_data_dg_quad1(nvarb*nq*G%nboun*nlayers)
+   real :: q_recv_quad1(nvarb, nq, G%nboun, nlayers)
+   real :: q_send_quad1(nvarb, nq, G%nboun, nlayers)
+
+   recv_data_dg_quad1 = 0.0
+   send_data_dg_quad1 = 0.0
+   q_recv_quad1 = 0.0
+   q_send_quad1 = 0.0
+
+   ! DG - Discontinuous communicator
+
+   !Load all the boundary data into a vector
+   call pack_data_dg_quad_layer(send_data_dg_quad1, q_face, nvarb, nlayers, nq)
+
+   !non-blocking sends-receives: message size=nmessage
+   call send_bound_dg_general_quad_layer(G, b, par, send_data_dg_quad1, recv_data_dg_quad1, nvarb, &
+      nlayers, nq, mpic%nreq, mpic%ireq, mpic%status)
+
+   !To build inter-processor fluxes, All Procs Must Wait
+   call mpi_waitall(mpic%nreq, mpic%ireq, mpic%status, mpic%ierr)
+
+   !Map Recv buffer to the boundary of the Receiver (unpack data)
+   call unpack_data_dg_general_quad_layer(G, par, q_send_quad1, q_recv_quad1, send_data_dg_quad1, &
+      recv_data_dg_quad1, nvarb, nlayers, nq)
+
+   !Build Inviscid Fluxes On Element Boundary
+   call create_nbhs_face_quad_layer(G, b, par, q_face, q_send_quad1, q_recv_quad1, nvarb, nlayers, nq)
 
 end subroutine bcl_create_communicator
-
-subroutine create_communicator_quad_layer_all(qprime_face,q_face,nvarb,nlayers)
-
-    use mod_basis, only: nq
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    !use mod_input, only: nlayers
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(nvarb,2,nq,nface,nlayers), intent(inout) :: q_face, qprime_face
-    integer, intent(in) :: nvarb, nlayers
-
-    integer :: multirate
-
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip, nvv
-    real :: recv_data_dg_quad1(2*nvarb*nq*nboun*nlayers)
-    real :: send_data_dg_quad1(2*nvarb*nq*nboun*nlayers)
-    real :: q_recv_quad1(2*nvarb,nq,nboun,nlayers), q_send_quad1(2*nvarb,nq,nboun,nlayers)
-
-    recv_data_dg_quad1 = 0.0
-    send_data_dg_quad1 = 0.0
-    q_recv_quad1 = 0.0
-    q_send_quad1 = 0.0
-
-    ! DG - Discontinuous communicator
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_quad_layer_all(send_data_dg_quad1,q_face,qprime_face,nvarb,nlayers)
-    
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_quad_layer(send_data_dg_quad1,recv_data_dg_quad1,2*nvarb, &
-        nlayers,nq,nreq,ireq,status)
-
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
-
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_quad_layer(q_send_quad1,q_recv_quad1,send_data_dg_quad1, &
-        recv_data_dg_quad1,2*nvarb,nlayers,nq)
-
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_quad_layer_all(q_face,qprime_face,q_send_quad1,q_recv_quad1, &
-        nvarb,nlayers)
-
-end subroutine create_communicator_quad_layer_all
-
-subroutine create_communicator_quad_1var(q_face)
-
-    use mod_basis, only: nq
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(2,nq,nface), intent(inout) :: q_face
-
-    integer :: multirate
-
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-    real :: recv_data_dg_quad1(nq*nboun)
-    real :: send_data_dg_quad1(nq*nboun)
-    real :: q_recv_quad1(nq,nboun), q_send_quad1(nq,nboun)
-
-    recv_data_dg_quad1 = 0.0
-    send_data_dg_quad1 = 0.0
-    q_recv_quad1 = 0.0
-    q_send_quad1 = 0.0
-
-    ! DG - Discontinuous communicator
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_quad_1v(send_data_dg_quad1,q_face)
-
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_quad(send_data_dg_quad1,recv_data_dg_quad1,1,nreq,ireq,status)
-
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
-
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_quad_1v(q_send_quad1,q_recv_quad1,send_data_dg_quad1, &
-        recv_data_dg_quad1)
-
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_quad_1v(q_face,q_send_quad1,q_recv_quad1,0)
-
-end subroutine create_communicator_quad_1var
-
-
-subroutine create_lap_postcommunicator_quad(rhs,nvarb)
-
-    use mod_basis, only: nq
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(2,npoin), intent(inout) :: rhs
-    integer, intent(in) :: nvarb
-
-    integer :: multirate
-
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-    real :: recv_data_dg_quad1(nvarb*nq*nboun)
-    real :: send_data_dg_quad1(nvarb*nq*nboun)
-    real :: q_recv_quad1(nvarb,nq,nboun), q_send_quad1(nvarb,nq,nboun)
-
-    recv_data_dg_quad1 = 0.0
-    send_data_dg_quad1 = 0.0
-    q_recv_quad1 = 0.0
-    q_send_quad1 = 0.0
-    
-    ! DG - Discontinuous communicator
-
-    !To build inter-processor fluxes, All Procs Must Wait
-    call mpi_waitall(nreq,ireq,status,ierr)
-
-    !Map Recv buffer to the boundary of the Receiver (unpack data)
-    call unpack_data_dg_general_quad(q_send_quad1,q_recv_quad1,send_data_dg_quad1, &
-        recv_data_dg_quad1,nvarb)
-
-    !Build Inviscid Fluxes On Element Boundary - need to add multirate here
-    call create_nbhs_face_lap_quad_ip(rhs,q_send_quad1,q_recv_quad1,nvarb,0)
-
-end subroutine create_lap_postcommunicator_quad
-
-subroutine create_lap_precommunicator_quad(q_face,nvarb)
-
-    use mod_basis, only: nq
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(nvarb,2,nq,nface), intent(in) :: q_face
-    integer, intent(in) :: nvarb
-
-    integer :: multirate
-
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-    real :: recv_data_dg_quad1(nvarb*nq*nboun)
-    real :: send_data_dg_quad1(nvarb*nq*nboun)
-    real :: q_recv_quad1(nvarb,nq,nboun), q_send_quad1(nvarb,nq,nboun)
-
-    recv_data_dg_quad1 = 0.0
-    send_data_dg_quad1 = 0.0
-    q_recv_quad1 = 0.0
-    q_send_quad1 = 0.0
-
-    ! DG - Discontinuous communicator
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_quad(send_data_dg_quad1,q_face,nvarb)
-
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_quad(send_data_dg_quad1,recv_data_dg_quad1,nvarb,nreq,ireq,status)
-
-end subroutine create_lap_precommunicator_quad
-
-subroutine create_lap_precommunicator_quad_v1(grad_uvdp,nvarb)
-
-    use mod_basis, only: nq
-
-    use mod_mpi_communicator, only: ierr, ireq, nreq, status
-
-    use mod_grid, only:  npoin, intma, nelem,nface,nboun, npoin_q
-
-    use mod_initial, only: nvar
-
-    use mod_metrics, only: massinv
-
-    use mod_p4est, only: plist
-
-    use mod_ref, only: q_send_quad, q_recv_quad, recv_data_dg_quad, send_data_dg_quad, nmessage
-
-    implicit none
-
-    !Global Arrays
-    real, dimension(4,npoin_q), intent(in) :: grad_uvdp
-    integer, intent(in) :: nvarb
-
-    integer :: multirate
-
-    !MPI Variables
-    integer :: i,j,k,iv,e,ip
-    real :: recv_data_dg_quad1(nvarb*nq*nboun)
-    real :: send_data_dg_quad1(nvarb*nq*nboun)
-    real :: q_recv_quad1(nvarb,nq,nboun), q_send_quad1(nvarb,nq,nboun)
-
-    recv_data_dg_quad1 = 0.0
-    send_data_dg_quad1 = 0.0
-    q_recv_quad1 = 0.0
-    q_send_quad1 = 0.0
-
-    ! DG - Discontinuous communicator
-
-    !Load all the boundary data into a vector
-    call pack_data_dg_quad_lap(send_data_dg_quad1,grad_uvdp,nvarb)
-
-    !non-blocking sends-receives: message size=nmessage
-    call send_bound_dg_general_quad(send_data_dg_quad1,recv_data_dg_quad1,nvarb,nreq,ireq,status)
-
-end subroutine create_lap_precommunicator_quad_v1

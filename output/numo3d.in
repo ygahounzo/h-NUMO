@@ -21,15 +21,17 @@ lread_external_grid = F,  ! Read external grid file
 
 /
 
-&input
+&input_nml
 dt= 100,
 dt_btp = 1.8,
 time_initial = 0.0,
 time_final   = 10800,
 time_restart = 10.0,
+write_restart_time = 3000.0, ! [time_scale units] writes a RESTART files (<=0 disables)
+                             ! Check RESTART/hNUMO.res
 time_scale = 1, !1=seconds, 3600=hours, 86400=days
 !lrestart_file = .true.,
-!irestart_file_number = 2
+!irestart_file_number = 2   ! set to the INDEX from RESTART/hNUMO.res to resume
 
 ! mlswe parameter
 ad_mlswe = 0.0,
@@ -37,7 +39,7 @@ botfr = 0, ! bottom Friction flag: 0 = no friction, 1 = linear, 2 = quadratic
 cd_mlswe = 0.0, ! cd = 1.0e-7 for linear, cd = 1e-3 (default) for quadratic bottom friction
 method_visc = 0,  ! 0=no viscosity
 visc_mlswe = 0.0, ! horizontal viscosity
-dg_integ_exact = T,
+dg_integ_exact = F,
 dump_data = T,    ! write output files
 beta = 0.0,  ! beta-plane Coriolis parameter (default = 0.0)
 f0 = 0.0,    ! Coriolis parameter (default = 0.0)
@@ -51,12 +53,15 @@ test_case = 'bump',
 
 ti_method_btp = 'rk35', ! Default = 'explicit' which is a two step method
 kstages = 5,
+kstages_bcl = 3,
+bcl_time_method = 'lsrk3',
+!rk_bcl_FS = T,
 
 space_method = 'dg', ! dg=discontinuous Galerkin
 
 fname_root = 'mlswe',
 format_vtk = 'ascii',
-out_type = 'nc',
+out_type = 'txt',
                   ! txt=binary output
                   ! nc=netcdf output;
                   ! vtk=Visual ToolKit (Paraview) output

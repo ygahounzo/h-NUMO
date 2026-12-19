@@ -1,586 +1,909 @@
 ! ===============================================================================================
 ! This module contains the routines for the baroclinic flux terms
-!   Author: Yao Gahounzo 
-!   Computing PhD 
+!   Author: Yao Gahounzo
+!   Computing PhD
 !   Boise State University
 !   Date: March 27, 2023
 ! ===============================================================================================
 
 module mod_layer_terms
-    
-    use mod_grid, only: npoin_q, nface, intma_dg_quad, face, npoin
-    use mod_basis, only: nqx, nqy, nqz, nq
-    use mod_input, only: nlayers
-        
+
+    use mod_grid,      only: grid
+    use mod_basis,     only: basis
+    use mod_input,     only: input
+    use mod_initial,   only: initial
+    use mod_face,      only: face_CS
+    use mod_tensor,    only: tensor_CS
+    use mod_metrics,   only: metrics
+    use mod_variables, only: btp_CS, bcl_CS
+    use mod_constants, only: gravity
+    use mod_initial_mlswe,    only: find_dry_elements
+
     implicit none
 
-    public :: layer_mom_boundary_df,  &
-            evaluate_mom, velocity_df, evaluate_mom_face, &
-            evaluate_bcl, evaluate_bcl_v1, &
-            evaluate_consistency_face, &
-            extract_qprime_df_face, extract_dprime_df_face, interpolate_dpp
+    public :: layer_mom_boundary_df,    &
+              velocity_df,              &
+              evaluate_consistency_face, &
+              extract_qprime_df_face,   &
+              interpolate_dpp
 
-    contains
+contains
 
-    subroutine interpolate_dpp(dprimeq,dprime_df)
+    subroutine interpolate_dpp(G, inp, b, tsp, dprimeq, dprime_df)
 
-        ! This routine interpolate layer mass from dofs to quad points
-
-        use mod_basis, only: npts
-        use mod_grid, only: npoin, npoin_q, intma, intma_dg_quad
-        use mod_input, only: nlayers
-        use mod_initial, only: psih, indexq
+        ! Interpolate layer mass from dofs to quad points
 
         implicit none
-        real, dimension(npoin_q,nlayers), intent(inout) :: dprimeq
-        real, dimension(npoin,nlayers), intent(inout) :: dprime_df
 
-        integer :: k, Iq,I, ip
-        real :: hi
+        type(grid),      intent(in)    :: G
+        type(input),     intent(in)    :: inp
+        type(basis),     intent(in)    :: b
+        type(tensor_CS), intent(in)    :: tsp
+
+        real, dimension(G%npoin_q, inp%nlayers), intent(inout) :: dprimeq
+        real, dimension(G%npoin,   inp%nlayers), intent(inout) :: dprime_df
+
+        integer :: Iq, I, ip
+        real    :: hi
 
         dprimeq = 0.0
 
-        ! do k = 1, nlayers
-
-        do Iq = 1,npoin_q
-            do ip = 1,npts
-
-                I = indexq(ip,Iq)
-                hi = psih(ip,Iq)
-                dprimeq(Iq,:) = dprimeq(Iq,:) + dprime_df(I,:)*hi
-
+        do Iq = 1, G%npoin_q
+            do ip = 1, b%npts
+                I  = tsp%indexq(ip, Iq)
+                hi = tsp%psih(ip, Iq)
+                dprimeq(Iq,:) = dprimeq(Iq,:) + dprime_df(I,:) * hi
             end do
         end do
 
     end subroutine interpolate_dpp
 
-    subroutine evaluate_consistency_face(mass_deficit_mass_face,dprime_df)
+    subroutine evaluate_consistency_face(G, inp, b, mf, btp, bcl, init, &
+                                         mass_deficit_mass_face, dprime_df)
 
-        ! This routines extracts the layer mass face values 
-
-        use mod_grid, only:  npoin_q, npoin, intma, nface, face
-        use mod_input, only: nlayers
-        use mod_face, only: imapl, imapr
-        use mod_variables, only: sum_layer_mass_flux_face, btp_mass_flux_face_ave
-        use mod_initial, only: pbprime_face
-        use mod_basis, only: ngl, psiq
+        ! Face mass deficits for the consistency correction
 
         implicit none
-        real, intent(out) :: mass_deficit_mass_face(2,2,nq,nface,nlayers)
-        real, intent(in) :: dprime_df(npoin,nlayers)
-    
-        ! Local variables
+
+        type(grid),    intent(in) :: G
+        type(input),   intent(in) :: inp
+        type(basis),   intent(in) :: b
+        type(face_CS), intent(in) :: mf
+        type(btp_CS),  intent(in) :: btp
+        type(bcl_CS),  intent(in) :: bcl
+        type(initial), intent(in) :: init
+
+        real, intent(out) :: mass_deficit_mass_face(2, 2, b%nq, G%nface, inp%nlayers)
+        real, intent(in)  :: dprime_df(G%npoin, inp%nlayers)
+
         integer :: iface, iquad, k, il, jl, kl, el, er, ir, jr, kr, I, n
-        real :: qprime_l, qprime_r, weights_face_l, weights_face_r, hi
+        real    :: qprime_l, qprime_r, weights_face_l, weights_face_r, hi
+        real    :: pbprime_l, pbprime_r
 
         mass_deficit_mass_face = 0.0
 
-        do k = 1,nlayers
+        do k = 1, inp%nlayers
 
-            do iface = 1, nface
+            do iface = 1, G%nface
 
-                !Store Left Side Variables
+                el = G%face(7,iface)
+                er = G%face(8,iface)
 
-                el = face(7,iface)
-                er = face(8,iface)
+                do iquad = 1, b%nq
 
-                do iquad = 1, nq
-                    
-                    qprime_l = 0.0; qprime_r = 0.0
+                    qprime_l = 0.0;  qprime_r = 0.0
+                    pbprime_l = 0.0; pbprime_r = 0.0
 
-                    do n = 1,ngl
-                        hi = psiq(n,iquad)
+                    do n = 1, b%ngl
+                        hi = mf%psiq_face(n,iquad,mf%face_half(iface))
 
-                        il = imapl(1,n,1,iface)
-                        jl = imapl(2,n,1,iface)
-                        kl = imapl(3,n,1,iface)
+                        il = mf%imapl(1,n,1,iface)
+                        jl = mf%imapl(2,n,1,iface)
+                        kl = mf%imapl(3,n,1,iface)
 
-                        I = intma(il,jl,kl,el)
-                        qprime_l = qprime_l + hi*dprime_df(I,k)
+                        I = G%intma(il,jl,kl,el)
+                        qprime_l  = qprime_l  + hi * dprime_df(I,k)
+                        pbprime_l = pbprime_l + hi * init%pbprime_df(I)
                     enddo
 
                     if(er > 0) then
-                        do n = 1,ngl
-                            hi = psiq(n,iquad)
-                            ir = imapr(1,n,1,iface)
-                            jr = imapr(2,n,1,iface)
-                            kr = imapr(3,n,1,iface)
-                            I = intma(ir,jr,kr,er)
-                           qprime_r = qprime_r + hi*dprime_df(I,k)
+                        do n = 1, b%ngl
+                            hi = b%psiq(n,iquad)
+                            ir = mf%imapr(1,n,1,iface)
+                            jr = mf%imapr(2,n,1,iface)
+                            kr = mf%imapr(3,n,1,iface)
+                            I = G%intma(ir,jr,kr,er)
+                            qprime_r  = qprime_r  + hi * dprime_df(I,k)
+                            pbprime_r = pbprime_r + hi * init%pbprime_df(I)
                         enddo
                     else
-                        qprime_r = qprime_l
+                        qprime_r  = qprime_l
+                        pbprime_r = pbprime_l
                     endif
-  
-                    weights_face_l = qprime_l / pbprime_face(1,iquad,iface)
-                    weights_face_r = qprime_r / pbprime_face(2,iquad,iface)
 
-                    mass_deficit_mass_face(1,1,iquad,iface,k) = weights_face_l* &
-                                                        (btp_mass_flux_face_ave(1,iquad,iface) &
-                                                        - sum_layer_mass_flux_face(1,iquad,iface))
-                    mass_deficit_mass_face(2,1,iquad,iface,k) = weights_face_l* &
-                                                        (btp_mass_flux_face_ave(2,iquad,iface) &
-                                                        - sum_layer_mass_flux_face(2,iquad,iface))
+                    weights_face_l = qprime_l / pbprime_l
+                    weights_face_r = qprime_r / pbprime_r
 
-                    mass_deficit_mass_face(1,2,iquad,iface,k) = weights_face_r* &
-                                                        (btp_mass_flux_face_ave(1,iquad,iface) &
-                                                        - sum_layer_mass_flux_face(1,iquad,iface))
-                    mass_deficit_mass_face(2,2,iquad,iface,k) = weights_face_r* &
-                                                        (btp_mass_flux_face_ave(2,iquad,iface) &
-                                                        - sum_layer_mass_flux_face(2,iquad,iface))
-                end do 
+                    mass_deficit_mass_face(1,1,iquad,iface,k) = weights_face_l * &
+                        (btp%btp_mass_flux_face_ave(1,iquad,iface) &
+                         - bcl%sum_layer_mass_flux_face(1,iquad,iface))
+                    mass_deficit_mass_face(2,1,iquad,iface,k) = weights_face_l * &
+                        (btp%btp_mass_flux_face_ave(2,iquad,iface) &
+                         - bcl%sum_layer_mass_flux_face(2,iquad,iface))
+
+                    mass_deficit_mass_face(1,2,iquad,iface,k) = weights_face_r * &
+                        (btp%btp_mass_flux_face_ave(1,iquad,iface) &
+                         - bcl%sum_layer_mass_flux_face(1,iquad,iface))
+                    mass_deficit_mass_face(2,2,iquad,iface,k) = weights_face_r * &
+                        (btp%btp_mass_flux_face_ave(2,iquad,iface) &
+                         - bcl%sum_layer_mass_flux_face(2,iquad,iface))
+                end do
             end do
         end do
 
-        call bcl_create_communicator(mass_deficit_mass_face,2,nlayers,nq)
-    
+        call bcl_create_communicator(mass_deficit_mass_face, 2, inp%nlayers, b%nq)
+
     end subroutine evaluate_consistency_face
 
-    subroutine velocity_df(q_df, qb_df)
-
-        use mod_grid, only : npoin, intma, face, nface 
-        use mod_basis, only : ngl
-        use mod_input, only: nlayers
-        use mod_face, only: imapl
+    ! Layer velocities (nc = 2, or 3 on the sphere)
+    subroutine velocity_df(G, inp, q_df, qb_df)
 
         implicit none
-        
-        real, dimension(3,npoin,nlayers), intent(inout) :: q_df
-        real, dimension(4,npoin), intent(in) :: qb_df
-        
-        real, dimension(nlayers) :: a, b, c
-        real, dimension(nlayers,2) :: r
-        real, dimension(nlayers) :: weight
-        real :: eps = 1.0e-12
-        real :: ubar, vbar, mult, dpbar
-        integer :: I, k, el, er, n , iface, il, jl, kl, Iq
-        real :: uv_df(2,npoin,nlayers)
+
+        type(grid),  intent(in)    :: G
+        type(input), intent(in)    :: inp
+
+        real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(inout) :: q_df
+        real, dimension(inp%nvar_btp, G%npoin),              intent(in)    :: qb_df
+
+        real    :: bar(inp%nvar_bcl-1)
+        integer :: I, k, ivar, nc
+        real    :: uv_df(inp%nvar_bcl-1, G%npoin, inp%nlayers)
+
+        nc = inp%nvar_bcl - 1
 
         uv_df = 0.0
 
-        do k = 1,nlayers
-            uv_df(1,:,k) = q_df(2,:,k) / q_df(1,:,k)
-            uv_df(2,:,k) = q_df(3,:,k) / q_df(1,:,k)
+        do k = 1, inp%nlayers
+            do ivar = 1, nc
+                uv_df(ivar,:,k) = q_df(ivar+1,:,k) / q_df(1,:,k)
+            end do
         end do
 
-        do I = 1, npoin
-            ubar = 0.0
-            vbar = 0.0
-            
-            do k = 1, nlayers
-                ubar = ubar + uv_df(1,I,k) * q_df(1,I,k)
-                vbar = vbar + uv_df(2,I,k) * q_df(1,I,k)
+        do I = 1, G%npoin
+            bar = 0.0
+
+            do k = 1, inp%nlayers
+                bar(:) = bar(:) + uv_df(:,I,k) * q_df(1,I,k)
             end do
 
-            if(qb_df(1,I) > 0.0) then
-                
-                ubar = ubar / qb_df(1,I)
-                vbar = vbar / qb_df(1,I)
+            if (qb_df(1,I) > 0.0) then
+                bar(:) = bar(:) / qb_df(1,I)
 
-                do k = 1, nlayers
-
-                    uv_df(1,I,k) = uv_df(1,I,k) - ubar + qb_df(3,I)/qb_df(1,I)
-                    uv_df(2,I,k) = uv_df(2,I,k) - vbar + qb_df(4,I)/qb_df(1,I)
+                do k = 1, inp%nlayers
+                    uv_df(:,I,k) = uv_df(:,I,k) - bar(:) + qb_df(3:2+nc,I)/qb_df(1,I)
                 end do
-
             else
                 uv_df(:,I,:) = 0.0
             end if
         end do
 
-        do k = 1,nlayers
-            q_df(2,:,k) = uv_df(1,:,k) * q_df(1,:,k)
-            q_df(3,:,k) = uv_df(2,:,k) * q_df(1,:,k)
+        do k = 1, inp%nlayers
+            do ivar = 1, nc
+                q_df(ivar+1,:,k) = uv_df(ivar,:,k) * q_df(1,:,k)
+            end do
         end do
 
     end subroutine velocity_df
 
-    subroutine evaluate_bcl(qprime_df_face, q_df, qprime_df, qb_df)
-
-        use mod_grid, only : npoin, intma, face, nface 
-        use mod_basis, only : ngl
-        use mod_input, only: nlayers
-        use mod_initial, only: pbprime_df
+    ! Baroclinic velocity (nc = 2, or 3 on the sphere)
+    subroutine extract_velocity(G, inp, b, mt, tsp, init, bcl, uv_df, q_df, qb_df)
 
         implicit none
-        
-        real, dimension(3,npoin,nlayers), intent(out) :: qprime_df
-        real, dimension(3,2,ngl,nface,nlayers), intent(out) :: qprime_df_face
-        real, dimension(4,npoin), intent(in) :: qb_df
-        real, dimension(3,npoin,nlayers), intent(inout) :: q_df
-        
-        integer :: I, k, el, er, n , iface, il, jl, kl, Iq
-        real :: uv_df(2,npoin,nlayers), one_plus_eta_temp(npoin)
 
-        call extract_velocity(uv_df, q_df, qb_df)
+      type(grid),    intent(in)  :: G
+      type(input),   intent(in)  :: inp
+      type(basis),   intent(in)  :: b
+      type(metrics), intent(in)  :: mt
+      type(tensor_CS), intent(in) :: tsp
+      type(initial), intent(in)    :: init
+      type(bcl_CS),  intent(inout) :: bcl
+      real, dimension(inp%nvar_bcl-1, G%npoin, inp%nlayers), intent(out) :: uv_df
+      real, dimension(inp%nvar_bcl,   G%npoin, inp%nlayers), intent(in)  :: q_df
+      real, dimension(inp%nvar_btp,   G%npoin),              intent(in)  :: qb_df
 
-        one_plus_eta_temp = 0.0
+        if (inp%lgpu_kernels) then
+            call extract_velocity_gpu(G, inp, b, mt, tsp, init, bcl, uv_df, q_df, qb_df)
+        else
+            call extract_velocity_cpu(G, inp, b, mt, tsp, init, bcl, uv_df, q_df, qb_df)
+        end if
 
-        do k = 1,nlayers
-            q_df(2,:,k) = uv_df(1,:,k) * q_df(1,:,k)
-            q_df(3,:,k) = uv_df(2,:,k) * q_df(1,:,k)
-
-            one_plus_eta_temp(:) = one_plus_eta_temp(:) + q_df(1,:,k)
-        end do
-
-        one_plus_eta_temp(:) = one_plus_eta_temp(:) / pbprime_df(:)
-
-        call extract_velocity(uv_df, q_df, qb_df)
-
-        do k = 1,nlayers
-            qprime_df(1,:,k) = q_df(1,:,k) / one_plus_eta_temp(:)
-            qprime_df(2,:,k) = uv_df(1,:,k) - qb_df(3,:)/qb_df(1,:)
-            qprime_df(3,:,k) = uv_df(2,:,k) - qb_df(4,:)/qb_df(1,:)
-        end do 
-
-        call extract_qprime_df_face(qprime_df_face,qprime_df)
-
-    end subroutine evaluate_bcl
-
-    subroutine evaluate_bcl_v1(q_df, qprime_df, qb_df)
-
-        use mod_grid, only : npoin, intma, face, nface 
-        use mod_basis, only : ngl
-        use mod_input, only: nlayers
-        use mod_initial, only: pbprime_df
-
-        implicit none
-        
-        real, dimension(3,npoin,nlayers), intent(inout) :: qprime_df
-        real, dimension(3,npoin,nlayers), intent(inout) :: q_df
-        real, dimension(4,npoin), intent(in) :: qb_df
-        
-        integer :: I, k, el, er, n , iface, il, jl, kl, Iq
-        real :: uv_df(2,npoin,nlayers), one_plus_eta_temp(npoin)
-
-        call extract_velocity(uv_df, q_df, qb_df)
-
-        do k = 1,nlayers
-            q_df(2,:,k) = uv_df(1,:,k) * q_df(1,:,k)
-            q_df(3,:,k) = uv_df(2,:,k) * q_df(1,:,k)
-        end do
-
-        call extract_velocity(uv_df, q_df, qb_df)
-
-        do k = 1,nlayers
-            qprime_df(2,:,k) = uv_df(1,:,k) - qb_df(3,:)/qb_df(1,:)
-            qprime_df(3,:,k) = uv_df(2,:,k) - qb_df(4,:)/qb_df(1,:)
-        end do 
-        
-    end subroutine evaluate_bcl_v1
-
-    subroutine extract_velocity(uv_df, q_df, qb_df)
-
-        use mod_grid, only : npoin, intma, face, nface 
-        use mod_basis, only : ngl
-        use mod_input, only: nlayers
-        use mod_face, only: imapl
-
-        implicit none
-        
-        real, dimension(3,npoin,nlayers), intent(in) :: q_df
-        real, dimension(4,npoin), intent(in) :: qb_df
-        real, dimension(2,npoin,nlayers), intent(out) :: uv_df
-        
-        real :: ubar, vbar
-        integer :: I, k, el, er, n , iface, il, jl, kl, Iq
-
-        uv_df = 0.0
-
-        do k = 1,nlayers
-            uv_df(1,:,k) = q_df(2,:,k) / q_df(1,:,k)
-            uv_df(2,:,k) = q_df(3,:,k) / q_df(1,:,k)
-        end do
-
-        do I = 1, npoin
-            ubar = 0.0
-            vbar = 0.0
-            
-            do k = 1, nlayers
-                ubar = ubar + uv_df(1,I,k) * q_df(1,I,k)
-                vbar = vbar + uv_df(2,I,k) * q_df(1,I,k)
-            end do
-
-            if(qb_df(1,I) > 0.0) then
-                
-                ubar = ubar / qb_df(1,I)
-                vbar = vbar / qb_df(1,I)
-
-                do k = 1, nlayers
-
-                    uv_df(1,I,k) = uv_df(1,I,k) - ubar + qb_df(3,I)/qb_df(1,I)
-                    uv_df(2,I,k) = uv_df(2,I,k) - vbar + qb_df(4,I)/qb_df(1,I)
-                end do
-
-            else
-                uv_df(:,I,:) = 0.0
-            end if
-        end do
-        
     end subroutine extract_velocity
 
-    subroutine evaluate_mom(q,q_df)
+    subroutine extract_velocity_gpu(G, inp, b, mt, tsp, init, bcl, uv_df, q_df, qb_df)
 
-        ! Interpolate from dofs to quadrature points 
+      implicit none
 
-        use mod_basis, only: nglx, ngly, nglz, nqx, nqy, nqz, psiqx, psiqy, psiqz, npts
-        use mod_grid, only:  nelem, npoin, npoin_q, intma, intma_dg_quad
-        use mod_input, only: nlayers
-        use mod_initial, only: psih, indexq
+      type(grid),    intent(in)  :: G
+      type(input),   intent(in)  :: inp
+      type(basis),   intent(in)  :: b
+      type(metrics), intent(in)  :: mt
+      type(tensor_CS), intent(in) :: tsp
+      type(initial), intent(in)    :: init
+      type(bcl_CS),  intent(inout) :: bcl
 
-        implicit none
+      real, dimension(inp%nvar_bcl-1, G%npoin, inp%nlayers), intent(out) :: uv_df
+      real, dimension(inp%nvar_bcl,   G%npoin, inp%nlayers), intent(in)  :: q_df
+      real, dimension(inp%nvar_btp,   G%npoin),              intent(in)  :: qb_df
 
-        real, intent(inout) :: q(3,npoin_q,nlayers)
-        real, intent(in) :: q_df(3,npoin,nlayers)
+      real    :: wjac, wsum, mult, btp_threshold, pbprime_avg
+      integer :: I, k, e, n, m, nc
+      integer :: nlayers_l, nelem_l, nglx_l, ngly_l
+      real, parameter :: eps = 1.0e-20
+      real, parameter :: blend_frac_lo = 0.01, blend_frac_hi = 0.10   ! blending band, fraction of pbprime
 
-        integer :: k, Iq, m, n, l,I, ip
-        real :: hi
+      real :: wk, ak, cut1, cut2, rng
+      integer :: ic
+      real :: bar(3)
+      logical :: use_pbprime_scaling
 
-        q(2:3,:,:) = 0.0
+      ! Dry elements
+      call find_dry_elements(G, inp, b, tsp, q_df, init%alpha_mlswe, bcl%dry_flg)
 
-        do Iq = 1,npoin_q
-            do ip = 1,npts
+      nlayers_l = inp%nlayers
+      nelem_l   = G%nelem
+      nglx_l    = b%nglx
+      ngly_l    = b%ngly
+      nc        = inp%nvar_bcl - 1
+      ! Blending band: h_cutoff1/2 if set, else scaled by the element's reference depth
+      use_pbprime_scaling = (inp%h_cutoff1 < 1.0e-2)
 
-                I = indexq(ip,Iq)
-                hi = psih(ip,Iq)
-                
-                q(2,Iq,:) = q(2,Iq,:) + q_df(2,I,:)*hi
-                q(3,Iq,:) = q(3,Iq,:) + q_df(3,I,:)*hi
+      ! Barotropic threshold: sum of the layer floors
+      btp_threshold = 0.0
+      do k = 1, nlayers_l
+          btp_threshold = btp_threshold + (gravity / init%alpha_mlswe(k)) * inp%dry_cutoff
+      end do
+
+      ! Part 1: velocity blending per element
+      !$acc parallel loop async(1) default(present) gang vector                 &
+      !$acc    present(G%intma, b%wglx, b%wgly, mt%jac, q_df, uv_df,            &
+      !$acc            init%pbprime_df, init%alpha_mlswe,                       &
+      !$acc            bcl%ev_dp, bcl%ev_mdp, bcl%ev_max,                       &
+      !$acc            bcl%ev_bc, bcl%ev_ctd, bcl%ev_r)                         &
+      !$acc    firstprivate(nlayers_l, nglx_l, ngly_l, nc, use_pbprime_scaling) &
+      !$acc    private(wsum, wjac, mult, pbprime_avg, I, k, m, n, ic,           &
+      !$acc            wk, ak, cut1, cut2, rng)
+      do e = 1, nelem_l
+
+        wsum = 0.0
+        pbprime_avg = 0.0
+        !$acc loop seq
+        do k = 1, nlayers_l
+            bcl%ev_dp(e,k) = 0.0
+            !$acc loop seq
+            do ic = 1, nc
+                bcl%ev_mdp(e,ic,k) = 0.0
+            end do
+            bcl%ev_max(e,k) = -huge(1.0)
+        end do
+
+        !$acc loop seq
+        do m = 1, ngly_l
+            !$acc loop seq
+            do n = 1, nglx_l
+                I    = G%intma(n, m, 1, e)
+                wjac = b%wglx(n) * b%wgly(m) * mt%jac(n, m, 1, e)
+                wsum = wsum + wjac
+                pbprime_avg = pbprime_avg + wjac * init%pbprime_df(I)
+                !$acc loop seq
+                do k = 1, nlayers_l
+                    bcl%ev_dp(e,k) = bcl%ev_dp(e,k) + wjac * q_df(1,I,k)
+                    !$acc loop seq
+                    do ic = 1, nc
+                        bcl%ev_mdp(e,ic,k) = bcl%ev_mdp(e,ic,k) + wjac * q_df(ic+1,I,k)
+                    end do
+                    bcl%ev_max(e,k) = max(bcl%ev_max(e,k), q_df(1,I,k))
+                end do
+            end do
+        end do
+        pbprime_avg = pbprime_avg / wsum
+
+        ! Tridiagonal system for the mass-weighted element-mean velocity (forward sweep)
+        !$acc loop seq
+        do k = 1, nlayers_l
+          bcl%ev_dp(e,k) = bcl%ev_dp(e,k) / wsum
+          if (use_pbprime_scaling) then
+              cut1 = blend_frac_lo * pbprime_avg / real(nlayers_l)
+              cut2 = blend_frac_hi * pbprime_avg / real(nlayers_l)
+          else
+              cut1 = (gravity / init%alpha_mlswe(k)) * inp%h_cutoff1
+              cut2 = (gravity / init%alpha_mlswe(k)) * inp%h_cutoff2
+          end if
+          rng = max(cut2 - cut1, eps)
+          wk  = (bcl%ev_max(e,k) - cut1) / rng
+          wk  = max(min(wk, 1.0), 0.0)
+
+          ! Off-diagonals
+          if (k == nlayers_l) then
+              ak = -(1.0 - wk)
+              bcl%ev_ctd(e,k) = 0.0
+          else if (k == 1) then
+              ak = 0.0
+              bcl%ev_ctd(e,k) = -(1.0 - wk)
+          else
+              ak = -0.5 * (1.0 - wk)
+              bcl%ev_ctd(e,k) = ak
+          end if
+
+          bcl%ev_bc(e,k) = 1.0
+          !$acc loop seq
+          do ic = 1, nc
+              bcl%ev_r(e,ic,k) = wk * (bcl%ev_mdp(e,ic,k) / wsum) / (bcl%ev_dp(e,k) + eps)
+          end do
+
+          if (k > 1) then
+              mult      = ak / bcl%ev_bc(e,k-1)
+              bcl%ev_bc(e,k) = bcl%ev_bc(e,k) - mult * bcl%ev_ctd(e,k-1)
+              !$acc loop seq
+              do ic = 1, nc
+                  bcl%ev_r(e,ic,k) = bcl%ev_r(e,ic,k) - mult * bcl%ev_r(e,ic,k-1)
+              end do
+          end if
+        end do
+
+        ! Back substitution
+        !$acc loop seq
+        do ic = 1, nc
+            bcl%ev_r(e,ic,nlayers_l) = bcl%ev_r(e,ic,nlayers_l) / bcl%ev_bc(e,nlayers_l)
+        end do
+        !$acc loop seq
+        do k = nlayers_l-1, 1, -1
+          !$acc loop seq
+          do ic = 1, nc
+              bcl%ev_r(e,ic,k) = (bcl%ev_r(e,ic,k) - bcl%ev_ctd(e,k) * bcl%ev_r(e,ic,k+1)) / bcl%ev_bc(e,k)
+          end do
+        end do
+
+        ! Blended velocities, weighted by each node's own thickness in the band
+        !$acc loop seq
+        do m = 1, ngly_l
+          !$acc loop seq
+          do n = 1, nglx_l
+            I = G%intma(n, m, 1, e)
+            !$acc loop seq
+            do k = 1, nlayers_l
+              if (use_pbprime_scaling) then
+                  cut1 = blend_frac_lo * pbprime_avg / real(nlayers_l)
+                  cut2 = blend_frac_hi * pbprime_avg / real(nlayers_l)
+              else
+                  cut1 = (gravity / init%alpha_mlswe(k)) * inp%h_cutoff1
+                  cut2 = (gravity / init%alpha_mlswe(k)) * inp%h_cutoff2
+              end if
+              rng = max(cut2 - cut1, eps)
+              wk  = max(min((q_df(1,I,k) - cut1) / rng, 1.0), 0.0)
+              !$acc loop seq
+              do ic = 1, nc
+                uv_df(ic,I,k) = wk * q_df(ic+1,I,k) / (q_df(1,I,k) + eps) &
+                              + (1.0 - wk) * bcl%ev_r(e,ic,k)
+              end do
+            end do
+          end do
+        end do
+
+      end do
+      !$acc end parallel loop
+
+
+      ! Part 2: barotropic consistency correction per node (dry layers skipped)
+      !$acc parallel loop async(1) default(present) gang vector collapse(3) &
+      !$acc    present(G%intma, uv_df, q_df, qb_df, bcl%dry_flg)            &
+      !$acc    firstprivate(nlayers_l, nglx_l, ngly_l, nc, btp_threshold)   &
+      !$acc    private(bar, I, k)
+      do e = 1, nelem_l
+        do m = 1, ngly_l
+          do n = 1, nglx_l
+            I = G%intma(n, m, 1, e)
+            bar(1:nc) = 0.0
+            !$acc loop seq
+            do k = 1, nlayers_l
+              if (bcl%dry_flg(e, k) == 2) cycle
+              bar(1:nc) = bar(1:nc) + uv_df(:,I,k) * q_df(1,I,k)
+            end do
+            if (qb_df(1,I) > btp_threshold) then
+              bar(1:nc) = bar(1:nc) / qb_df(1,I)
+              !$acc loop seq
+              do k = 1, nlayers_l
+                if (bcl%dry_flg(e, k) == 2) cycle
+                uv_df(:,I,k) = uv_df(:,I,k) - (bar(1:nc) - qb_df(3:2+nc,I)/qb_df(1,I))
+              end do
+            else
+              !$acc loop seq
+              do k = 1, nlayers_l
+                uv_df(:,I,k) = 0.0
+              end do
+            end if
+          end do
+        end do
+      end do
+      !$acc end parallel loop
+
+       !$acc wait(1)   ! queue 1 work of this routine done before returning
+
+    end subroutine extract_velocity_gpu
+
+    subroutine extract_velocity_cpu(G, inp, b, mt, tsp, init, bcl, uv_df, q_df, qb_df)
+
+      implicit none
+
+      type(grid),    intent(in)  :: G
+      type(input),   intent(in)  :: inp
+      type(basis),   intent(in)  :: b
+      type(metrics), intent(in)  :: mt
+      type(tensor_CS), intent(in) :: tsp
+      type(initial), intent(in)    :: init
+      type(bcl_CS),  intent(inout) :: bcl
+
+      real, dimension(inp%nvar_bcl-1, G%npoin, inp%nlayers), intent(out) :: uv_df
+      real, dimension(inp%nvar_bcl,   G%npoin, inp%nlayers), intent(in)  :: q_df
+      real, dimension(inp%nvar_btp,   G%npoin),              intent(in)  :: qb_df
+
+      real    :: wjac, wsum, mult, btp_threshold, pbprime_avg
+      integer :: I, k, e, n, m, nc
+      integer :: nlayers_l, nelem_l, nglx_l, ngly_l
+      real, parameter :: eps = 1.0e-20
+      real, parameter :: blend_frac_lo = 0.01, blend_frac_hi = 0.10   ! blending band, fraction of pbprime
+
+      real :: dp_avg(inp%nlayers)
+      real :: mdp_avg(3, inp%nlayers)
+      real :: dp_max(inp%nlayers)
+      real :: dp_cutoff1(inp%nlayers), dp_cutoff2(inp%nlayers), dp_range(inp%nlayers)
+      real :: a(inp%nlayers), bc(inp%nlayers), c_td(inp%nlayers)
+      real :: r(inp%nlayers, 3)
+      real :: vel_ave(3, inp%nlayers)
+      real :: weight(inp%nlayers)
+      real :: bar(3)
+      logical :: use_pbprime_scaling
+
+      ! Dry elements
+      call find_dry_elements(G, inp, b, tsp, q_df, init%alpha_mlswe, bcl%dry_flg)
+
+      nlayers_l = inp%nlayers
+      nelem_l   = G%nelem
+      nglx_l    = b%nglx
+      ngly_l    = b%ngly
+      nc        = inp%nvar_bcl - 1
+      ! Blending band: h_cutoff1/2 if set, else scaled by the element's reference depth
+      use_pbprime_scaling = (inp%h_cutoff1 < 1.0e-2)
+
+      ! Barotropic threshold: sum of the layer floors
+      btp_threshold = 0.0
+      do k = 1, nlayers_l
+          btp_threshold = btp_threshold + (gravity / init%alpha_mlswe(k)) * inp%dry_cutoff
+      end do
+
+      ! Part 1: velocity blending per element
+      do e = 1, nelem_l
+
+        wsum = 0.0
+        pbprime_avg = 0.0
+        do k = 1, nlayers_l
+            dp_avg(k) = 0.0;  mdp_avg(1:nc,k) = 0.0
+            dp_max(k) = -huge(1.0)
+        end do
+
+        do m = 1, ngly_l
+            do n = 1, nglx_l
+                I    = G%intma(n, m, 1, e)
+                wjac = b%wglx(n) * b%wgly(m) * mt%jac(n, m, 1, e)
+                wsum = wsum + wjac
+                pbprime_avg = pbprime_avg + wjac * init%pbprime_df(I)
+                do k = 1, nlayers_l
+                    dp_avg(k)    = dp_avg(k)    + wjac * q_df(1,I,k)
+                    mdp_avg(1:nc,k) = mdp_avg(1:nc,k) + wjac * q_df(2:nc+1,I,k)
+                    dp_max(k)    = max(dp_max(k), q_df(1,I,k))
+                end do
             end do
         end do
 
-    end subroutine evaluate_mom
+        do k = 1, nlayers_l
+          dp_avg(k)    = dp_avg(k)    / wsum
+          mdp_avg(1:nc,k) = mdp_avg(1:nc,k) / wsum
+        end do
+        pbprime_avg = pbprime_avg / wsum
 
-    subroutine extract_qprime_df_face(qprime_df_face,qprime_df)
+        ! Blending-band thresholds
+        do k = 1, nlayers_l
+          if (use_pbprime_scaling) then
+              dp_cutoff1(k) = blend_frac_lo * pbprime_avg / real(nlayers_l)
+              dp_cutoff2(k) = blend_frac_hi * pbprime_avg / real(nlayers_l)
+          else
+              dp_cutoff1(k) = (gravity / init%alpha_mlswe(k)) * inp%h_cutoff1
+              dp_cutoff2(k) = (gravity / init%alpha_mlswe(k)) * inp%h_cutoff2
+          end if
+          dp_range(k) = max(dp_cutoff2(k) - dp_cutoff1(k), eps)
+        end do
 
-        ! Interpolate from dofs to quadrature points
+        ! Tridiagonal system for the mass-weighted element-mean velocity
+        do k = 1, nlayers_l
+          weight(k) = (dp_max(k) - dp_cutoff1(k)) / dp_range(k)
+          weight(k) = max(min(weight(k), 1.0), 0.0)
+          bc(k)   = 1.0
+          r(k, 1:nc) = weight(k) * mdp_avg(1:nc,k) / (dp_avg(k) + eps)
+        end do
+        a(1)            = 0.0
+        c_td(1)         = -(1.0 - weight(1))
+        a(nlayers_l)    = -(1.0 - weight(nlayers_l))
+        c_td(nlayers_l) = 0.0
+        do k = 2, nlayers_l - 1
+          a(k)    = -0.5 * (1.0 - weight(k))
+          c_td(k) = a(k)
+        end do
 
-        use mod_basis, only: nq, npts, ngl
-        use mod_grid, only:  npoin, npoin_q, intma, intma_dg_quad, face
-        use mod_input, only: nlayers
-        use mod_face, only: imapl_q, imapr_q, normal_vector_q, normal_vector, imapl, imapr
-        use mod_initial, only: psih, indexq
+        ! Forward sweep
+        do k = 2, nlayers_l
+            mult   = a(k) / bc(k-1)
+            bc(k)  = bc(k)  - mult * c_td(k-1)
+            r(k,1:nc) = r(k,1:nc) - mult * r(k-1,1:nc)
+        end do
+        ! Back substitution
+        vel_ave(1:nc,nlayers_l) = r(nlayers_l,1:nc) / bc(nlayers_l)
+        do k = nlayers_l-1, 1, -1
+          vel_ave(1:nc,k) = (r(k,1:nc) - c_td(k) * vel_ave(1:nc,k+1)) / bc(k)
+        end do
+
+        ! Blended velocities, weighted by each node's own thickness in the band
+        do m = 1, ngly_l
+          do n = 1, nglx_l
+            I = G%intma(n, m, 1, e)
+            do k = 1, nlayers_l
+              weight(k) = (q_df(1,I,k) - dp_cutoff1(k)) / dp_range(k)
+              weight(k) = max(min(weight(k), 1.0), 0.0)
+              uv_df(:,I,k) = weight(k) * q_df(2:nc+1,I,k) / (q_df(1,I,k) + eps) &
+                            + (1.0 - weight(k)) * vel_ave(1:nc,k)
+            end do
+          end do
+        end do
+
+      end do
+
+      ! Part 2: barotropic consistency correction per node (dry layers skipped)
+      do e = 1, nelem_l
+        do m = 1, ngly_l
+          do n = 1, nglx_l
+            I = G%intma(n, m, 1, e)
+            bar(1:nc) = 0.0
+            do k = 1, nlayers_l
+              if (bcl%dry_flg(e, k) == 2) cycle
+              bar(1:nc) = bar(1:nc) + uv_df(:,I,k) * q_df(1,I,k)
+            end do
+            if (qb_df(1,I) > btp_threshold) then
+              bar(1:nc) = bar(1:nc) / qb_df(1,I)
+              do k = 1, nlayers_l
+                if (bcl%dry_flg(e, k) == 2) cycle
+                uv_df(:,I,k) = uv_df(:,I,k) - (bar(1:nc) - qb_df(3:2+nc,I)/qb_df(1,I))
+              end do
+            else
+              do k = 1, nlayers_l
+                uv_df(:,I,k) = 0.0
+              end do
+            end if
+          end do
+        end do
+      end do
+
+    end subroutine extract_velocity_cpu
+
+    ! Baroclinic primed variables
+    subroutine extract_qprime_df_face(G, inp, b, mt, tsp, init, bcl, qprime_df, q_df, qb_df)
 
         implicit none
 
-        real, dimension(3,2,ngl,nface,nlayers), intent(out) :: qprime_df_face
-        real, dimension(3,npoin,nlayers), intent(in) :: qprime_df
+      type(grid),      intent(in) :: G
+      type(input),     intent(in) :: inp
+      type(basis),     intent(in) :: b
+      type(metrics),   intent(in) :: mt
+      type(tensor_CS), intent(in) :: tsp
+      type(initial),   intent(in)    :: init
+      type(bcl_CS),    intent(inout) :: bcl
+      real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(out) :: qprime_df
+      real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(in)  :: q_df
+      real, dimension(inp%nvar_btp, G%npoin),              intent(in)  :: qb_df
 
-        integer :: k, Iq, I, ip, iface, iquad, el, er, il, jl, ir, jr, kl, kr, n
-        real :: hi, nx, ny, un(nlayers)
-
-        qprime_df_face = 0.0
-
-        do iface = 1, nface
-
-            !Store Left Side Variables
-            el = face(7,iface)
-            er = face(8,iface)
-
-            do n = 1, ngl
-
-                il = imapl(1,n,1,iface)
-                jl = imapl(2,n,1,iface)
-                kl = imapl(3,n,1,iface)
-                I = intma(il,jl,kl,el)
-
-                qprime_df_face(1:3,1,n,iface,:) = qprime_df(1:3,I,:)
-
-                if(er > 0) then
-
-                    ir = imapr(1,n,1,iface)
-                    jr = imapr(2,n,1,iface)
-                    kr = imapr(3,n,1,iface)
-                    I = intma(ir,jr,kr,er)
-
-                    qprime_df_face(1:3,2,n,iface,:) = qprime_df(1:3,I,:)
-
-                else
-
-                    qprime_df_face(1:3,2,n,iface,:) = qprime_df_face(1:3,1,n,iface,:)
-
-                    if(er == -4) then
-                        nx = normal_vector(1,n,1,iface)
-                        ny = normal_vector(2,n,1,iface)
-                        un = qprime_df(2,I,:)*nx + qprime_df(3,I,:)*ny
-                        qprime_df_face(2,2,n,iface,:) = qprime_df(2,I,:) - 2.0*un*nx
-                        qprime_df_face(3,2,n,iface,:) = qprime_df(3,I,:) - 2.0*un*ny
-                    elseif(er == -2) then
-                        qprime_df_face(2:3,2,n,iface,:) = -qprime_df_face(2:3,1,n,iface,:)
-                    end if
-                end if
-            end do
-        end do
+        if (inp%lgpu_kernels) then
+            call extract_qprime_df_face_gpu(G, inp, b, mt, tsp, init, bcl, qprime_df, q_df, qb_df)
+        else
+            call extract_qprime_df_face_cpu(G, inp, b, mt, tsp, init, bcl, qprime_df, q_df, qb_df)
+        end if
 
     end subroutine extract_qprime_df_face
 
-    subroutine extract_dprime_df_face(dprime_df_face,dprime_df)
+    subroutine extract_qprime_df_face_gpu(G, inp, b, mt, tsp, init, bcl, qprime_df, q_df, qb_df)
 
-        ! Interpolate from dofs to quadrature points
-        use mod_basis, only: nq, npts, ngl
-        use mod_grid, only:  npoin, npoin_q, intma, intma_dg_quad, face
-        use mod_input, only: nlayers
-        use mod_face, only: imapl_q, imapr_q, normal_vector_q, normal_vector, imapl, imapr
-        use mod_initial, only: psih, indexq
+      implicit none
 
-        implicit none
+      type(grid),      intent(in) :: G
+      type(input),     intent(in) :: inp
+      type(basis),     intent(in) :: b
+      type(metrics),   intent(in) :: mt
+      type(tensor_CS), intent(in) :: tsp
+      type(initial),   intent(in)    :: init
+      type(bcl_CS),    intent(inout) :: bcl
 
-        real, dimension(2,ngl,nface,nlayers), intent(out) :: dprime_df_face
-        real, dimension(npoin,nlayers), intent(in) :: dprime_df
+      real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(out) :: qprime_df
+      real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(in)  :: q_df
+      real, dimension(inp%nvar_btp, G%npoin),              intent(in)  :: qb_df
 
-        integer :: k, Iq, I, ip, iface, iquad, el, er, il, jl, ir, jr, kl, kr, n
-        real :: hi, nx, ny, un(nlayers)
+      integer :: k, I, e, n, m, nelem_l, nlayers_l, nglx_l, ngly_l, nc
+      real    :: ope, btp_threshold, max_qprime_spd, dp_threshold
+      real    :: uv_df(inp%nvar_bcl-1, G%npoin, inp%nlayers)
+      real    :: vb1, vb2, vb3
 
-        dprime_df_face = 0.0
+      nelem_l   = G%nelem
+      nlayers_l = inp%nlayers
+      nglx_l    = b%nglx
+      ngly_l    = b%ngly
+      nc        = inp%nvar_bcl - 1
 
-        do iface = 1, nface
+      ! BTP threshold
+      btp_threshold = 0.0
+      do k = 1, nlayers_l
+          btp_threshold = btp_threshold + (gravity / init%alpha_mlswe(k)) * inp%dry_cutoff
+      end do
 
-            !Store Left Side Variables
-            el = face(7,iface)
-            er = face(8,iface)
+      ! Layer threshold for the qprime limiter: btp_threshold/nlayers
+      dp_threshold   = btp_threshold / real(nlayers_l)
+      max_qprime_spd = 100.0
 
-            do n = 1, ngl
+      !$acc data create(uv_df)
 
-                il = imapl(1,n,1,iface)
-                jl = imapl(2,n,1,iface)
-                kl = imapl(3,n,1,iface)
-                I = intma(il,jl,kl,el)
+      !$acc kernels async(1) default(present) present(qprime_df)
+      qprime_df = 0.0
+      !$acc end kernels
 
-                dprime_df_face(1,n,iface,:) = dprime_df(I,:)
+      call extract_velocity(G, inp, b, mt, tsp, init, bcl, uv_df, q_df, qb_df)
 
-                if(er > 0) then
+      ! One thread per (element, node); dry layers stay zero
+      !$acc parallel loop async(1) default(present) gang vector collapse(3)                  &
+      !$acc    present(G%intma, qprime_df, q_df, qb_df, uv_df, init%pbprime_df, bcl%dry_flg) &
+      !$acc    firstprivate(nelem_l, nlayers_l, nglx_l, ngly_l, nc, btp_threshold)           &
+      !$acc    private(I, k, ope, vb1, vb2, vb3)
+      do e = 1, nelem_l
+        do m = 1, ngly_l
+          do n = 1, nglx_l
+            I = G%intma(n, m, 1, e)
 
-                    ir = imapr(1,n,1,iface)
-                    jr = imapr(2,n,1,iface)
-                    kr = imapr(3,n,1,iface)
-                    I = intma(ir,jr,kr,er)
+            ope = 0.0
+            !$acc loop seq
+            do k = 1, nlayers_l
+                if (bcl%dry_flg(e, k) == 2) cycle
+                ope = ope + q_df(1,I,k)
+            end do
+            ope = ope / init%pbprime_df(I)
 
-                    dprime_df_face(2,n,iface,:) = dprime_df(I,:)
+            vb1 = 0.0;  vb2 = 0.0;  vb3 = 0.0
+            if (qb_df(1,I) > btp_threshold) then
+              vb1 = qb_df(3,I) / qb_df(1,I)
+              vb2 = qb_df(4,I) / qb_df(1,I)
+              if (nc == 3) vb3 = qb_df(5,I) / qb_df(1,I)
+            end if
+
+            !$acc loop seq
+            do k = 1, nlayers_l
+                if (bcl%dry_flg(e, k) == 2) cycle
+                if (ope > 0.0) qprime_df(1,I,k) = q_df(1,I,k) / ope
+                ! Tiny ope inflates qprime_df(1): zero the velocity deviation
+                if (qb_df(1,I) > btp_threshold) then
+                    qprime_df(2,I,k) = uv_df(1,I,k) - vb1
+                    qprime_df(3,I,k) = uv_df(2,I,k) - vb2
+                    if (nc == 3) qprime_df(4,I,k) = uv_df(3,I,k) - vb3
                 else
-                    dprime_df_face(2,n,iface,:) = dprime_df_face(1,n,iface,:)
+                    qprime_df(2,I,k) = 0.0
+                    qprime_df(3,I,k) = 0.0
+                    if (nc == 3) qprime_df(4,I,k) = 0.0
                 end if
             end do
+          end do
         end do
+      end do
+      !$acc end parallel loop
 
-    end subroutine extract_dprime_df_face
+      !$acc wait(1)   ! queue 1 work of this routine done before returning
+      !$acc end data
 
-    subroutine evaluate_mom_face(q_face, q)
+    end subroutine extract_qprime_df_face_gpu
 
-        use mod_basis, only: nglx, ngly, nglz, nqx, nqy, nqz,nq
-        use mod_grid, only:  npoin_q, intma_dg_quad, mod_grid_get_face_nq, nface,face
-        use mod_input, only: nlayers
-        use mod_face, only: imapl_q, imapr_q, normal_vector_q
+    subroutine extract_qprime_df_face_cpu(G, inp, b, mt, tsp, init, bcl, qprime_df, q_df, qb_df)
+
+      implicit none
+
+      type(grid),      intent(in) :: G
+      type(input),     intent(in) :: inp
+      type(basis),     intent(in) :: b
+      type(metrics),   intent(in) :: mt
+      type(tensor_CS), intent(in) :: tsp
+      type(initial),   intent(in)    :: init
+      type(bcl_CS),    intent(inout) :: bcl
+
+      real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(out) :: qprime_df
+      real, dimension(inp%nvar_bcl, G%npoin, inp%nlayers), intent(in)  :: q_df
+      real, dimension(inp%nvar_btp, G%npoin),              intent(in)  :: qb_df
+
+      integer :: k, I, e, n, m, nelem_l, nlayers_l, nglx_l, ngly_l, nc
+      real    :: ope, btp_threshold, max_qprime_spd, dp_threshold
+      real    :: uv_df(inp%nvar_bcl-1, G%npoin, inp%nlayers)
+      real    :: vel_btp(inp%nvar_bcl-1)
+
+      nelem_l   = G%nelem
+      nlayers_l = inp%nlayers
+      nglx_l    = b%nglx
+      ngly_l    = b%ngly
+      nc        = inp%nvar_bcl - 1
+
+      ! BTP threshold
+      btp_threshold = 0.0
+      do k = 1, nlayers_l
+          btp_threshold = btp_threshold + (gravity / init%alpha_mlswe(k)) * inp%dry_cutoff
+      end do
+
+      ! Layer threshold for the qprime limiter: btp_threshold/nlayers
+      dp_threshold   = btp_threshold / real(nlayers_l)
+      max_qprime_spd = 100.0
+
+
+      qprime_df = 0.0
+
+      call extract_velocity(G, inp, b, mt, tsp, init, bcl, uv_df, q_df, qb_df)
+
+      ! Per element; dry layers stay zero
+      do e = 1, nelem_l
+        do m = 1, ngly_l
+          do n = 1, nglx_l
+            I = G%intma(n, m, 1, e)
+
+            ope = 0.0
+            do k = 1, nlayers_l
+                if (bcl%dry_flg(e, k) == 2) cycle
+                ope = ope + q_df(1,I,k)
+            end do
+            ope = ope / init%pbprime_df(I)
+
+            if (qb_df(1,I) > btp_threshold) then
+              vel_btp(:) = qb_df(3:2+nc,I) / qb_df(1,I)
+            else
+              vel_btp(:) = 0.0
+            end if
+
+            do k = 1, nlayers_l
+                if (bcl%dry_flg(e, k) == 2) cycle
+                if (ope > 0.0) qprime_df(1,I,k) = q_df(1,I,k) / ope
+                ! Tiny ope inflates qprime_df(1): zero the velocity deviation
+                if (qb_df(1,I) > btp_threshold) then
+                    qprime_df(2:nc+1,I,k) = uv_df(:,I,k) - vel_btp(:)
+                else
+                    qprime_df(2:nc+1,I,k) = 0.0
+                end if
+            end do
+          end do
+        end do
+      end do
+
+
+    end subroutine extract_qprime_df_face_cpu
+
+    subroutine layer_mom_boundary_df(G, inp, b, mf, init, q)
 
         implicit none
 
-        real, dimension(3, 2, nq, nface, nlayers), intent(inout) :: q_face
-        real, dimension(3, npoin_q, nlayers), intent(in) :: q
-    
-        integer :: k, iface, iquad, ilocl, ilocr, el, er, il, jl, ir, jr, I, kl, kr, jquad
-        real :: nx, ny, un(nlayers)
-    
-        q_face(2:3,:,:,:,:) = 0.0
-    
-        ! do k = 1, nlayers
-        do iface = 1, nface
+        type(grid),    intent(in)    :: G
+        type(input),   intent(in)    :: inp
+        type(basis),   intent(in)    :: b
+        type(face_CS), intent(in)    :: mf
+        type(initial), intent(in)    :: init
 
-            !Store Left Side Variables
-            el = face(7,iface)
-            er = face(8,iface)
+        real, intent(inout) :: q(inp%nvar_bcl, G%npoin, inp%nlayers)
 
-            do iquad = 1, nq
+        integer :: iface, n, il, jl, kl, el, er, I, k, ivar
+        integer :: nface_l, ngl_l, nlayers_l, nc
+        real    :: nx, ny, nz, upnl_k
+        real    :: nvec(inp%nvar_bcl-1)
+        logical :: has_w
 
-                il = imapl_q(1,iquad,1,iface)
-                jl = imapl_q(2,iquad,1,iface)
-                kl = imapl_q(3,iquad,1,iface)
-                I = intma_dg_quad(il,jl,kl,el)
+        nface_l   = G%nface
+        ngl_l     = b%ngl
+        nlayers_l = inp%nlayers
+        nc        = inp%nvar_bcl - 1
+        has_w     = (inp%nvar_bcl == 4) ! sphere: w carried
 
-                q_face(2:3,1,iquad,iface,:) = q(2:3,I,:)
-
-                if(er > 0) then
-
-                    ir = imapr_q(1,iquad,1,iface)
-                    jr = imapr_q(2,iquad,1,iface)
-                    kr = imapr_q(3,iquad,1,iface)
-                    I = intma_dg_quad(ir,jr,kr,er)
-
-                    q_face(2:3,2,iquad,iface,:) = q(2:3,I,:)
-
-                else 
-                    q_face(2:3,2,iquad,iface,:) = q_face(2:3,1,iquad,iface,:)
-                    if(er == -4) then
-
-                        nx = normal_vector_q(1,iquad,1,iface)
-                        ny = normal_vector_q(2,iquad,1,iface)
-
-                        un = q(2,I,:)*nx + q(3,I,:)*ny
-                        q_face(2,2,iquad,iface,:) = q(2,I,:) - 2.0*un*nx
-                        q_face(3,2,iquad,iface,:) = q(3,I,:) - 2.0*un*ny
-                    elseif(er == -2) then 
-                        q_face(2:3,2,iquad,iface,:) = -q_face(2:3,1,iquad,iface,:)
-                    end if
-                end if
+        ! Sphere: remove the radial momentum
+        if (has_w) then
+            !$acc parallel loop async(1) default(present) gang collapse(2) &
+            !$acc    present(init%kvector, q) private(nx, ny, nz, upnl_k)
+            do k = 1, nlayers_l
+                do I = 1, G%npoin
+                    nx     = init%kvector(1,I)
+                    ny     = init%kvector(2,I)
+                    nz     = init%kvector(3,I)
+                    upnl_k = q(2,I,k)*nx + q(3,I,k)*ny + q(4,I,k)*nz
+                    q(2,I,k) = q(2,I,k) - upnl_k*nx
+                    q(3,I,k) = q(3,I,k) - upnl_k*ny
+                    q(4,I,k) = q(4,I,k) - upnl_k*nz
+                end do
             end do
-        end do
-        ! end do
-    
-    end subroutine evaluate_mom_face
+            !$acc end parallel loop
+        end if
 
-    subroutine layer_mom_boundary_df(q)
+        ! Wall faces
+        !$acc data copy(q)
 
-        use mod_basis, only: nglx, ngly, nqx, nqy, nqz, ngl,nq
-        use mod_grid, only:  npoin, intma, nface, face,mod_grid_get_face_nq
-        use mod_initial, only: pbprime_face
-        use mod_face, only: imapl, imapr, normal_vector
-        use mod_input, only: nlayers
+        !$acc parallel loop async(1) default(present) gang               &
+        !$acc    present(G%face, G%intma, mf%imapl, mf%normal_vector, q) &
+        !$acc    firstprivate(nface_l, ngl_l, nlayers_l, nc)             &
+        !$acc    private(il, jl, kl, el, er, I, nvec, upnl_k)
+        do iface = 1, nface_l
 
-        implicit none
+            el = G%face(7,iface)
+            er = G%face(8,iface)
 
-        real, intent(inout) :: q(2,npoin,nlayers)
-
-        integer :: iface, n, il, jl, ir, jr, el, er, ilocl, ilocr, I,kl,kr,k
-        real :: nx, ny, upnl(nlayers)
-
-        do iface = 1, nface                 
-
-            !Store Left Side Variables
-            ilocl = face(5,iface)
-            ilocr = face(6,iface)
-            el = face(7,iface)
-            er = face(8,iface)
-
-            if(er == -4) then
-                do n = 1, ngl
-
-                    il=imapl(1,n,1,iface)
-                    jl=imapl(2,n,1,iface)
-                    kl=imapl(3,n,1,iface)
-                    I=intma(il,jl,kl,el)
-
-                    nx = normal_vector(1,n,1,iface)
-                    ny = normal_vector(2,n,1,iface)
-
-                    upnl = q(1,I,:)*nx + q(2,I,:)*ny
-                    q(1,I,:) = q(1,I,:) - upnl*nx
-                    q(2,I,:) = q(2,I,:) - upnl*ny
-
+            if (er == -4) then
+                !$acc loop seq
+                do n = 1, ngl_l
+                    il = mf%imapl(1,n,1,iface)
+                    jl = mf%imapl(2,n,1,iface)
+                    kl = mf%imapl(3,n,1,iface)
+                    I  = G%intma(il,jl,kl,el)
+                    nvec(1:nc) = mf%normal_vector(1:nc,n,1,iface)
+                    !$acc loop seq
+                    do k = 1, nlayers_l
+                        ! Reflection v' = v - (v.n) n
+                        upnl_k = 0.0
+                        !$acc loop seq
+                        do ivar = 1, nc
+                            upnl_k = upnl_k + q(ivar+1,I,k)*nvec(ivar)
+                        end do
+                        !$acc loop seq
+                        do ivar = 1, nc
+                            !$acc atomic update
+                            q(ivar+1,I,k) = q(ivar+1,I,k) - upnl_k*nvec(ivar)
+                        end do
+                    end do
                 end do
 
-            elseif(er == -2) then
-                do n = 1, ngl
-
-                    il=imapl(1,n,1,iface)
-                    jl=imapl(2,n,1,iface)
-                    kl=imapl(3,n,1,iface)
-                    I=intma(il,jl,kl,el)
-
-                    q(1,I,:) = 0.0
-                    q(2,I,:) = 0.0
-
+            elseif (er == -2) then
+                !$acc loop seq
+                do n = 1, ngl_l
+                    il = mf%imapl(1,n,1,iface)
+                    jl = mf%imapl(2,n,1,iface)
+                    kl = mf%imapl(3,n,1,iface)
+                    I  = G%intma(il,jl,kl,el)
+                    !$acc loop seq
+                    do k = 1, nlayers_l
+                        !$acc loop seq
+                        do ivar = 1, nc
+                            !$acc atomic write
+                            q(ivar+1,I,k) = 0.0
+                        end do
+                    end do
                 end do
             end if
         end do
-      
-    end subroutine layer_mom_boundary_df 
+        !$acc end parallel loop
+
+        !$acc wait(1)   ! queue 1 work of this routine done before returning
+        !$acc end data
+
+        ! Solid body rotation: momentum direction from the initial wind field
+        if (has_w .and. trim(inp%test_case) == 'solid_body') then
+            !$acc parallel loop default(present) gang collapse(2) present(q, init%q_df)
+            do k = 1, nlayers_l
+                do I = 1, G%npoin
+                    q(2,I,k) = (init%q_df(2,I,k)/init%q_df(1,I,k)) * q(1,I,k)
+                    q(3,I,k) = (init%q_df(3,I,k)/init%q_df(1,I,k)) * q(1,I,k)
+                    q(4,I,k) = (init%q_df(4,I,k)/init%q_df(1,I,k)) * q(1,I,k)
+                end do
+            end do
+            !$acc end parallel loop
+        end if
+
+    end subroutine layer_mom_boundary_df
 
 end module mod_layer_terms
