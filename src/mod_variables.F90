@@ -169,12 +169,10 @@ module mod_variables
       real, dimension(:,:,:), allocatable :: sf_z, sf_mdl, sf_mdr, sf_H
       real, dimension(:,:,:), allocatable :: sf_fdp, sf_fu, sf_fv, sf_fw
       real, dimension(:,:),   allocatable :: sf_pep, sf_pem, sf_zep, sf_zem, sf_hl, sf_hr
-      ! Face fluxes for the fixed-order RHS gather (no atomics): sf_gl/sf_gr (ifq,eq,k)
-      ! normal mass, u, v, w flux, left/right side; face_gather (2,npoin) signed face
-      ! node index n + ngl*(iface-1) of the node's xi-face (1) and eta-face (2), <0 left
-      real, dimension(:,:,:), allocatable :: sf_gl, sf_gr
-      real, dimension(:,:,:), allocatable :: sf_bd   ! (side,k,ifq) layer dp for the internal-wave penalty speed
-      integer, dimension(:,:), allocatable :: face_gather
+      real, dimension(:,:,:), allocatable :: sf_gl, sf_gr   ! (ifq,eq,k) left/right face fluxes for the node gather
+      real, dimension(:,:,:), allocatable :: sf_bd          ! (side,k,ifq) layer dp for the internal-wave penalty speed
+      integer, dimension(:),   allocatable :: gather_start  ! first entry of each node in gather_list
+      integer, dimension(:),   allocatable :: gather_list   ! face node indices of each node (< 0: left side)
 
    end type bcl_CS
 
@@ -410,7 +408,7 @@ contains
                bcl%sf_z, bcl%sf_mdl, bcl%sf_mdr, bcl%sf_H,                    &
                bcl%sf_fdp, bcl%sf_fu, bcl%sf_fv, bcl%sf_fw,                   &
                bcl%sf_pep, bcl%sf_pem, bcl%sf_zep, bcl%sf_zem,                &
-               bcl%sf_hl, bcl%sf_hr, bcl%sf_gl, bcl%sf_gr, bcl%sf_bd, bcl%face_gather)
+               bcl%sf_hl, bcl%sf_hr, bcl%sf_gl, bcl%sf_gr, bcl%sf_bd, bcl%gather_start, bcl%gather_list)
          end if
          allocate(                                                               &
             btp%F_vol(G%npoin_q,4,3),                                        &
@@ -430,9 +428,10 @@ contains
             bcl%sf_fv(b%nq*G%nface,3,inp%nlayers),  bcl%sf_fw(b%nq*G%nface,3,inp%nlayers),  &
             bcl%sf_gl(b%nq*G%nface,4,inp%nlayers),  bcl%sf_gr(b%nq*G%nface,4,inp%nlayers),  &
             bcl%sf_bd(2,inp%nlayers,b%nq*G%nface),                                  &
-            bcl%face_gather(2,G%npoin),                                             &
+            bcl%gather_start(G%npoin+1), bcl%gather_list(2*b%ngl*G%nface),           &
             stat=stat)
          if (stat /= 0) stop "** Not Enough Memory – mod_allocate_mlswe (GPU work arrays)"
+         bcl%gather_start = 0
       end if
       bcl%nu_smag  = 0.0
 

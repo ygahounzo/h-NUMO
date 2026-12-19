@@ -22,7 +22,7 @@ module mod_time_loop
     use mod_ref,              only: mref
     use mod_mpi_communicator, only: mpi_communicator
     use mpi
-    use mod_openacc_utilities, only: openacc_initialize, openacc_enter_data
+    use mod_openacc_utilities, only: openacc_initialize, openacc_enter_data, openacc_exit_data
     use mod_initial_mlswe,    only: bcl_itime
     use mod_bcl_filter,       only: bcl_filter_init, bcl_filter_apply, bcl_filter_report, bcl_filter_free
     use mod_btp_colloc,       only: btp_colloc_check
@@ -93,6 +93,9 @@ contains
         ! Setup Number of Time-steps
         time  = 0
         ntime = ceiling(inp%time_final / inp%dt)
+
+        ! GPU of this rank (before the start-up adapt, which puts the mesh arrays on it)
+        call openacc_initialize(par)
 
         ! Flow-driven adapt: adapt to the initial state before the first step, with the
         ! initial conditions evaluated again on each new mesh (amr_adapt_lvl times)
@@ -245,7 +248,8 @@ contains
             print *, "Begin Time Integration: "
         end if
 
-        call openacc_initialize(par)
+        ! (again after a start-up adapt: the state was reset to the initial conditions)
+        call openacc_exit_data(G, b, mf, btp, bcl, init, tsp, mt, par, ref)
         call openacc_enter_data(G, b, mf, btp, bcl, init, tsp, mt, par, ref)
         ! Kernels read inp scalars (e.g. dry_cutoff); keep one device copy so each
         ! launch does not upload and free it. inp is not modified after initialization.

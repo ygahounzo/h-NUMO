@@ -129,6 +129,10 @@ contains
 
         implicit none
 
+        ! (b%fx, b%fy stay on the device: the basis does not change)
+        if (allocated(jac_n)) then
+            !$acc exit data delete(jac_n, q_ref, qb_ref, vinv, eps_e, q_wk, qb_wk)
+        end if
         if (allocated(jac_n))  deallocate(jac_n)
         if (allocated(q_ref))  deallocate(q_ref)
         if (allocated(qb_ref)) deallocate(qb_ref)

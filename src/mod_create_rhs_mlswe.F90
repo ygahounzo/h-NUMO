@@ -27,7 +27,6 @@ module mod_create_rhs_mlswe
 
     public :: layer_mass_rhs, bcl_rhs, bcl_apply_implicit_vertical_viscosity
 
-    logical, private :: bcl_gather_set = .false.   ! bcl%face_gather built (GPU face gather)
 
 contains
 
@@ -1564,6 +1563,7 @@ contains
         real :: p_intersect_bot, p_intersect_top, one_plus_eta_edge
         real :: H_corr1, p_inc1, H_corr2, p_inc2, weight, ope_l, ope_r
         integer :: el, er
+        integer :: ih   ! half of the coarse face (hanging faces), 0 otherwise
         real :: ul, ur, vl, vr, wl, wr, dpl, dpr, nxl, nyl, nzl, uu, vv, ww, un
         real :: uu_dp_flux_deficit(3), vv_dp_flux_deficit(3), ww_dp_flux_deficit(3), dp_deficit(3)
         real, parameter :: eps1 = 1.0e-20
@@ -1585,13 +1585,11 @@ contains
         nfq       = nface_f*nq_f
         npoin_f   = G%npoin
 
-        if (.not. bcl_gather_set) then
-            call bcl_face_gather_setup(G, b, mf, bcl)
-            bcl_gather_set = .true.
-        end if
+        ! gather list: once per mesh (gather_start zeroed by mod_allocate_mlswe)
+        if (bcl%gather_start(1) == 0) call bcl_face_gather_setup(G, b, mf, bcl)
 
         !$acc data present(G%face, G%face_type,                                                       &
-        !$acc              mf%face_I, mf%normal_vector_q, mf%jac_faceq,                               &
+        !$acc              mf%face_I, mf%normal_vector_q, mf%jac_faceq, mf%face_half, mf%psiq_face,   &
         !$acc              b%psiq,                                                                    &
         !$acc              init%alpha_mlswe, init%zbot_face,                                          &
         !$acc              btp%ope_face_ave, btp%uvb_face_ave, btp%ope2_face_ave,                     &
@@ -1602,14 +1600,14 @@ contains
         !$acc              bcl%sf_z, bcl%sf_pep, bcl%sf_pem, bcl%sf_zep, bcl%sf_zem,                  &
         !$acc              bcl%sf_hl, bcl%sf_hr, bcl%sf_mdl, bcl%sf_mdr, bcl%sf_H,                    &
         !$acc              bcl%sf_fdp, bcl%sf_fu, bcl%sf_fv, bcl%sf_fw,                               &
-        !$acc              bcl%sf_gl, bcl%sf_gr, bcl%face_gather, bcl%sf_bd)
+        !$acc              bcl%sf_gl, bcl%sf_gr, bcl%gather_start, bcl%gather_list, bcl%sf_bd)
 
         ! One thread per (face, quadrature point)
         !$acc parallel loop gang vector async(1)                        &
         !$acc   private(qbl, qbr, ql, qr, pfl, pfr, pfl1, pfr1, iv, s_fdp, s_fu, s_fv, s_fw,                                       &
         !$acc           s_adl, s_adr,                                                                &
         !$acc           uu_dp_flux_deficit, vv_dp_flux_deficit, ww_dp_flux_deficit, dp_deficit,      &
-        !$acc           iface, el, er, k, iquad, ktemp, I, il, jl, ir, jr, kl, kr, n,                &
+        !$acc           iface, el, er, ih, k, iquad, ktemp, I, il, jl, ir, jr, kl, kr, n,            &
         !$acc           nxl, nyl, nzl, wq, hi, uu, vv, ww, un,                                       &
         !$acc           flux_xl, flux_xr, flux_yl, flux_yr, flux_zl, flux_zr, hl, hr,                &
         !$acc           dpl, dpr, ul, ur, vl, vr, wl, wr, ope_l, ope_r, one_plus_eta_edge,           &
@@ -1627,6 +1625,7 @@ contains
 
             el = G%face(7,iface)
             er = G%face(8,iface)
+            ih = mf%face_half(iface)   ! 0, or the half of the coarse (left) face
 
             qbl(1) = btp%ope_face_ave(1,iquad,iface)
             qbl(2) = btp%uvb_face_ave(1,1,iquad,iface)
@@ -1651,7 +1650,7 @@ contains
                 !$acc loop seq
                 do n = 1, ngl_f
                     I  = mf%face_I(n,1,iface)
-                    hi = b%psiq(n,iquad)
+                    hi = mf%psiq_face(n,iquad,ih)
                     ql(1) = ql(1) + hi*qprime_df(1,I,k)
                     ql(2) = ql(2) + hi*qprime_df(2,I,k)
                     ql(3) = ql(3) + hi*qprime_df(3,I,k)
@@ -2015,27 +2014,22 @@ contains
         end do  ! ifq
         !$acc end parallel loop
 
-        ! Gather: one thread per (node, layer). Each node adds the quadrature points of its
-        ! xi-face, then of its eta-face, in a fixed order, so the result is reproducible.
-        ! Each term is (wq*hi)*flux as in the former atomic scatter. MPI faces are left to
-        ! create_nbhs_face_bcl_sphere.
-        !$acc parallel loop gang vector collapse(2) async(1) private(l, fi, fn, fface, fq, ifq, wh, r1, r2, r3, r4)
+        ! Gather: each node adds its face terms in a fixed order (MPI faces: create_nbhs_face_bcl_sphere)
+        !$acc parallel loop gang vector collapse(2) async(1) private(l, fi, fn, fface, fq, ifq, wh, r1, r2, r3, r4, ih)
         do k = 1, nlayers_f
             do I = 1, npoin_f
 
-                if (bcl%face_gather(1,I) == 0 .and. bcl%face_gather(2,I) == 0) cycle
+                if (bcl%gather_start(I+1) == bcl%gather_start(I)) cycle
 
                 r1 = rhs(1,I,k)
                 r2 = rhs(2,I,k)
                 r3 = rhs(3,I,k)
                 r4 = rhs(4,I,k)
 
-                ! Slot 1: xi-face, slot 2: eta-face
                 !$acc loop seq unroll(1)
-                do l = 1, 2
+                do l = bcl%gather_start(I), bcl%gather_start(I+1) - 1
 
-                    fi = bcl%face_gather(l,I)
-                    if (fi == 0) cycle
+                    fi = bcl%gather_list(l)
 
                     fn    = mod(abs(fi) - 1, ngl_f) + 1      ! face node
                     fface = (abs(fi) - 1)/ngl_f + 1          ! face
@@ -2043,10 +2037,11 @@ contains
                     if (fi < 0) then
 
                         ! Left side: subtract
+                        ih = mf%face_half(fface)
                         !$acc loop seq unroll(1)
                         do fq = 1, nq_f
                             ifq = fq + (fface - 1)*nq_f
-                            wh  = mf%jac_faceq(fq,1,fface)*b%psiq(fn,fq)
+                            wh  = mf%jac_faceq(fq,1,fface)*mf%psiq_face(fn,fq,ih)
 
                             r1 = r1 - wh*bcl%sf_gl(ifq,1,k)
                             r2 = r2 - wh*bcl%sf_gl(ifq,2,k)
@@ -2090,10 +2085,7 @@ contains
 
     subroutine bcl_face_gather_setup(G, b, mf, bcl)
 
-        ! Node table for the baroclinic face gather (set once): for each node, the face node
-        ! index n + ngl*(iface-1) of its xi-face (slot 1: local faces 5, 6) and eta-face
-        ! (slot 2: local faces 3, 4); negative on the left side, 0 if none. Same node map
-        ! (mf%face_I) as the face kernel; MPI faces (face_type 2) left out.
+        ! Node list of the baroclinic face gather, once per mesh: xi-faces then eta-faces, MPI faces left out
 
         implicit none
 
@@ -2102,44 +2094,43 @@ contains
         type(face_CS), intent(in)    :: mf
         type(bcl_CS),  intent(inout) :: bcl
 
-        integer :: iface, n, I, slot, lface, idx
+        integer, dimension(:), allocatable :: nfill
+        integer :: iface, n, I, s, slot, lface, ipass
 
-        bcl%face_gather = 0
+        ! pass 1 counts the entries of each node, pass 2 fills them
+        allocate(nfill(G%npoin))
+        bcl%gather_start = 0
+        do ipass = 1, 2
+            nfill = 0
+            do slot = 1, 2
+                do iface = 1, G%nface
 
-        do iface = 1, G%nface
+                    if (G%face_type(iface) == 2) cycle
 
-            if (G%face_type(iface) == 2) cycle
+                    do s = 1, 2
+                        if (s == 2 .and. G%face(8,iface) <= 0) cycle
+                        lface = G%face(4+s,iface)
+                        if ((lface == 5 .or. lface == 6) .neqv. (slot == 1)) cycle
+                        do n = 1, b%ngl
+                            I = mf%face_I(n,s,iface)
+                            nfill(I) = nfill(I) + 1
+                            if (ipass == 2) bcl%gather_list(bcl%gather_start(I) + nfill(I) - 1) = &
+                                (2*s - 3)*(n + b%ngl*(iface - 1))
+                        end do
+                    end do
 
-            do n = 1, b%ngl
-
-                idx = n + b%ngl*(iface - 1)
-
-                ! Left element
-                lface = G%face(5,iface)
-                slot  = 2
-                if (lface == 5 .or. lface == 6) slot = 1
-
-                I = mf%face_I(n,1,iface)
-                if (bcl%face_gather(slot,I) /= 0) stop '** bcl_face_gather_setup: node set twice'
-                bcl%face_gather(slot,I) = -idx
-
-                ! Right element
-                if (G%face(8,iface) > 0) then
-
-                    lface = G%face(6,iface)
-                    slot  = 2
-                    if (lface == 5 .or. lface == 6) slot = 1
-
-                    I = mf%face_I(n,2,iface)
-                    if (bcl%face_gather(slot,I) /= 0) stop '** bcl_face_gather_setup: node set twice'
-                    bcl%face_gather(slot,I) = idx
-
-                end if
-
+                end do
             end do
+            if (ipass == 1) then
+                bcl%gather_start(1) = 1
+                do I = 1, G%npoin
+                    bcl%gather_start(I+1) = bcl%gather_start(I) + nfill(I)
+                end do
+            end if
         end do
+        deallocate(nfill)
 
-        !$acc update device(bcl%face_gather)
+        !$acc update device(bcl%gather_start, bcl%gather_list)
 
     end subroutine bcl_face_gather_setup
 
@@ -2893,7 +2884,7 @@ contains
         dp_advec = 0.0
         !$acc end kernels
 
-        !$acc parallel loop gang                                                 &
+        !$acc parallel loop gang vector                                          &
         !$acc   private(qp, qb, dp, udp, vdp, wdp, flux, weight_dp, wq, hi,      &
         !$acc           dhdx, dhdy, dhdz, k, I, ip, is_dry)                       &
         !$acc   firstprivate(npoin_q_l, npts_l, nlayers_l, dry_cutoff_l)

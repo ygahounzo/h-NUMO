@@ -139,7 +139,10 @@ module mod_initial_mlswe
 
         implicit none
 
-        if (allocated(poslim_T)) deallocate(poslim_T)
+        if (allocated(poslim_T)) then
+            !$acc exit data delete(poslim_T)
+            deallocate(poslim_T)
+        end if
 
     end subroutine poslimiter_free
    
@@ -640,6 +643,8 @@ module mod_initial_mlswe
             end do !ipass
         end do !e
         !$acc end parallel loop
+
+        !$acc wait(1)   ! queue 1 work done before callers read q
 
     end subroutine poslimiter
 

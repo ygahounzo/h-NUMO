@@ -132,6 +132,7 @@ contains
         use mod_constants,        only: gravity
         use mod_p4est,            only: mod_p4est_adapt, mod_p4est_set_bed_ref, mod_p4est_set_indicator
         use mod_initial,          only: mod_initial_bed, lsnap_guard
+        use mod_face,             only: mod_face_build_node_index
         use mod_bc,               only: mod_bc_free
         use mod_ape,              only: ape_init, ape_free
         use mod_bcl_filter,       only: bcl_filter_init, bcl_filter_free, q_ref, qb_ref
@@ -139,6 +140,8 @@ contains
         use mod_layer_terms,      only: extract_qprime_df_face
         use mod_barotropic_terms, only: btp_bcl_coeffs_qdf, btp_terms_free
         use mod_mpi_face_gather,  only: mpi_face_gather_free
+        use mod_rhs_btp,          only: btp_gpu_free
+        use mod_openacc_utilities, only: openacc_enter_data, openacc_exit_data, acc_data_on
 
         implicit none
 
@@ -175,7 +178,6 @@ contains
         integer :: nneg, nneg_g, nelem_g, ierr
         logical :: lref, lband, lflow
 
-        if (inp%lgpu_kernels) error stop "mesh_adapt: not implemented for the GPU kernels"
         if (inp%btp_collocation) error stop "mesh_adapt: not with btp_collocation"
         if (inp%is_non_conforming_flg == 0) error stop "mesh_adapt: needs is_non_conforming_flg > 0"
 
@@ -186,6 +188,13 @@ contains
         ! Transfer array: layer states, barotropic state, filter reference (if kept), bed, pbprime
         ns   = nvl*nl + nvb
         lref = allocated(q_ref)
+        ! Device: the state back to the host (the mesh arrays are rebuilt there)
+        if (acc_data_on) then
+            !$acc update host(bcl%q_df, btp%qb_df)
+            if (lref) then
+                !$acc update host(q_ref, qb_ref)
+            end if
+        end if
         nfs  = ns
         if (lref) nfs = 2*ns
         nf   = nfs + 2
@@ -204,7 +213,16 @@ contains
         q(nfs+2, :) = init%pbprime_df
         alpha = init%alpha_mlswe(1:nl)
 
-        ! Free everything sized by the old mesh (G, par, gg are rebuilt by the adapt)
+        ! Free everything sized by the old mesh (G, par, gg are rebuilt by the adapt),
+        ! device copies first
+        call openacc_exit_data(G, b, mf, btp, bcl, init, tsp, mt, par, ref)
+        call mod_bc_free()
+        call ape_free()
+        call bcl_filter_free()
+        call poslimiter_free()
+        call btp_terms_free()
+        call btp_gpu_free()
+        call mpi_face_gather_free()
         mf   = mf0
         btp  = btp0
         bcl  = bcl0
@@ -213,12 +231,6 @@ contains
         mt   = mt0
         ref  = ref0
         mpic = mpic0
-        call mod_bc_free()
-        call ape_free()
-        call bcl_filter_free()
-        call poslimiter_free()
-        call btp_terms_free()
-        call mpi_face_gather_free()
 
         ! Mark towards the box / band levels only
         inp_a = inp
@@ -265,6 +277,8 @@ contains
         lsnap_guard = (time <= 0.0)
         call initialize_fields(G, inp, b, par, mf, btp, bcl, init, tsp, mt, ref, mpic)
         lsnap_guard = .true.
+        ! node table of the GPU face kernels (as in amain)
+        if (inp%lgpu_kernels) call mod_face_build_node_index(G, b, mf)
 
         ! Bottom layer takes up the change of the re-evaluated bed (interfaces kept)
         allocate(db(G%npoin), dpp(G%npoin))
@@ -310,8 +324,14 @@ contains
             bcl%q_df(:, :, k) = q((k-1)*nvl+1:k*nvl, :)
         end do
         btp%qb_df(:, :) = q(nvl*nl+1:ns, :)
+
+        ! Device copies of the new mesh arrays and state, as at the start of the time loop
+        call openacc_enter_data(G, b, mf, btp, bcl, init, tsp, mt, par, ref)
+        !$acc update device(inp) if_present
+
         ! Positivity limiter: the transfer can take a thin layer below the film
         call poslimiter(b, G, inp, mt, bcl%q_df, init%alpha_mlswe)
+        !$acc update host(bcl%q_df)
 
         ! Filter (reference state carried over) and APE arrays
         call bcl_filter_init(G, b, inp, mt, bcl%q_df, btp%qb_df)
@@ -320,6 +340,7 @@ contains
                 q_ref(:, :, k) = q(ns+(k-1)*nvl+1:ns+k*nvl, :)
             end do
             qb_ref(:, :) = q(ns+nvl*nl+1:nfs, :)
+            !$acc update device(q_ref, qb_ref)
         end if
         call ape_init(G, b, inp, ref, init%alpha_mlswe)
 

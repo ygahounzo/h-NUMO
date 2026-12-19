@@ -57,7 +57,7 @@ contains
         npoin_l   = G%npoin
         nvarb_l   = inp%nvar_bcl
 
-        !$acc kernels default(present) async(1) present(bcl%rhs_visc_bcl)
+        !$acc kernels default(present) present(bcl%rhs_visc_bcl)
         bcl%rhs_visc_bcl = 0.0
         !$acc end kernels
 
@@ -85,6 +85,8 @@ contains
             end do
         end do
         !$acc end parallel loop
+
+        !$acc wait(1)   ! rhs complete before callers read it
 
     end subroutine create_rhs_bcl
 

@@ -195,7 +195,6 @@ contains
         if (nbad_all > 0) error stop 'mod_face_split_hanging: unexpected hanging-face table from p4est'
         if (.not. inp%is_mlswe) error stop 'hanging faces: only the multilayer (is_mlswe) model'
         if (inp%btp_collocation) error stop 'hanging faces: not with btp_collocation'
-        if (inp%lgpu_kernels) error stop 'hanging faces: not with the GPU kernels (lgpu_kernels)'
         if (inp%c_APE > 0.0) error stop 'hanging faces: APE term (c_APE > 0) not supported yet'
 
         allocate(face_new(b%FACE_LEN, nface_new), type_new(nface_new), nc_new(nface_new))

@@ -121,6 +121,12 @@ contains
 
         implicit none
 
+        if (allocated(ape_force)) then
+            !$acc exit data delete(ape_force, ape_force_btp)
+        end if
+        if (allocated(drho)) then
+            !$acc exit data delete(drho, zf, qf, lf, gf, sbuf, rbuf)
+        end if
         if (allocated(ape_force))        deallocate(ape_force)
         if (allocated(ape_force_btp))    deallocate(ape_force_btp)
         if (allocated(ape_force_btp_df)) deallocate(ape_force_btp_df)
